@@ -1,0 +1,29 @@
+# build output
+/build/
+/cmake-build-*/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# IDE
+/.idea/
+/.vs/
+*.user
+*.sln
+*.vcxproj*
+
+# test scratch directories
+/_t/
+/_deep/
+/_docs/
+/_bench/
+/_smoke/
+/_p/
+__pycache__/
+*.pyc
+
+# local logs
+*.log
