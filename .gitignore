@@ -27,3 +27,7 @@ __pycache__/
 
 # local logs
 *.log
+
+# never commit credentials
+_tok*
+*.tmp

@@ -25,6 +25,27 @@ void Out(const std::string& s) {
     ::WriteFile(h, s.data(), static_cast<DWORD>(s.size()), &wrote, nullptr);
 }
 
+// 成功时的结果行：让调用方（模型 / 脚本）能确认「哪个文件、变成什么样」。
+// 格式：OK <verb> <path> lines=<n> bytes=<n> [extra]
+// 失败时由 TfError 走 stderr，退出码非 0。
+void ReportOk(const char* verb, const std::wstring& path, const EditStats& st,
+              const std::string& extra = std::string()) {
+    std::string line = "OK ";
+    line += verb;
+    line += " ";
+    line += detail::NarrowFromWide(path);
+    line += " lines=";
+    line += std::to_string(st.lines_out);
+    line += " bytes=";
+    line += std::to_string(st.bytes_out);
+    if (!extra.empty()) {
+        line += " ";
+        line += extra;
+    }
+    line += "\n";
+    Out(line);
+}
+
 [[noreturn]] void ThrowRange(int64_t spec) {
     throw TfError(ExitCode::OutOfRange, "line number out of range: " + std::to_string(spec));
 }
@@ -190,24 +211,31 @@ EditStats RewriteFile(const Options& o, const RewritePlan& plan, ContentSource& 
         st.bytes_out = writer.bytesWritten();
     }
 
-    if (o.dry_run) return st;
+    if (o.dry_run) {
+        ReportOk("dry-run", target, st, "no changes written");
+        return st;
+    }
 
     if (o.backup) BackupFile(target, o.backup_suffix);
     AtomicReplace(target, tmp);
-    tmp_guard.release();  // 已被移动，无需再删
+    tmp_guard.release();
     return st;
 }
 
 }  // namespace
 
 EditStats RunMkdir(const Options& o) {
-    MakeDirs(o.path, o.parents);
-    return {};
+    const bool created = MakeDirs(o.path, o.parents);
+    EditStats st;
+    ReportOk("mkdir", AbsolutePath(o.path), st, created ? "created=1" : "created=0 (already exists)");
+    return st;
 }
 
 EditStats RunCreate(const Options& o) {
-    CreateEmptyFile(o.path, o.parents);
-    return {};
+    const bool created = CreateEmptyFile(o.path, o.parents);
+    EditStats st;
+    ReportOk("create", AbsolutePath(o.path), st, created ? "created=1" : "created=0 (already exists)");
+    return st;
 }
 
 EditStats RunCount(const Options& o) {
@@ -325,9 +353,10 @@ EditStats RunAppend(const Options& o) {
         first = false;
     }
     writer.finish();
-    rollback.release();  // 成功：数据已完整落盘
+    rollback.release();
     st.lines_out = writer.linesWritten();
     st.bytes_out = writer.bytesWritten();
+    ReportOk("append", target, st);
     return st;
 }
 
@@ -353,7 +382,9 @@ EditStats RunInsert(const Options& o) {
     std::unique_ptr<ContentSource> content =
         MakeContentSource(o.text, o.from, o.enc, o.max_line);
     const FileProbe fp = ProbeFile(target);
-    return RewriteFile(o, plan, *content, total, fp.ends_with_lf);
+    EditStats st = RewriteFile(o, plan, *content, total, fp.ends_with_lf);
+    if (!o.dry_run) ReportOk("insert", AbsolutePath(target), st);
+    return st;
 }
 
 EditStats RunReplace(const Options& o) {
@@ -371,7 +402,9 @@ EditStats RunReplace(const Options& o) {
     std::unique_ptr<ContentSource> content =
         MakeContentSource(o.text, o.from, o.enc, o.max_line);
     const FileProbe fp = ProbeFile(target);
-    return RewriteFile(o, plan, *content, total, fp.ends_with_lf);
+    EditStats st = RewriteFile(o, plan, *content, total, fp.ends_with_lf);
+    if (!o.dry_run) ReportOk("replace", AbsolutePath(target), st);
+    return st;
 }
 
 EditStats RunDelete(const Options& o) {
@@ -398,7 +431,9 @@ EditStats RunDelete(const Options& o) {
     plan.span = span;
     EmptySource content;
     const FileProbe fp = ProbeFile(target);
-    return RewriteFile(o, plan, content, total, fp.ends_with_lf);
+    EditStats st = RewriteFile(o, plan, content, total, fp.ends_with_lf);
+    if (!o.dry_run) ReportOk("delete", AbsolutePath(target), st);
+    return st;
 }
 
 EditStats Run(const Options& o) {
