@@ -6,6 +6,8 @@
 
 一个用 C++17 写的单文件命令行工具，用于在 Windows 上**创建目录、创建文件，并对文本文件做逐行追加、插入、改写、删除**。
 
+> 当前版本 **1.2.0**。相对 1.1.0：新增 stat 命令；append 目标不存在时自动创建；修复 --parents 在目标目录不存在时锁文件先于目录创建的 bug。
+
 > **核心理念：载荷永不走命令行参数。**
 > 内容一律从标准输入或 --from <文件> 流式读入，因此完全绕开 cmd.exe 的 8191 字符限制。
 
@@ -160,6 +162,7 @@ tf <command> [options] [content-source]
 | mkdir | tf mkdir <dir> [--parents] | — | 创建目录，多级、幂等 |
 | create | tf create -f <file> [--parents] | — | 创建空文件，已存在则不动 |
 | count | tf count -f <file> | 只读 | 输出行数 |
+| stat | tf stat -f <file> | 只读 | 一行返回 lines / bytes / bom / encoding / empty |
 | read | tf read -f <file> [-n i] [-m k] | 只读 | 输出第 i..i+k-1 行，保留原行尾 |
 | append | tf append -f <file> [src] | **否**（O(1)） | 在文件末尾追加 N 行 |
 | insert | tf insert -f <file> -n i [src] | 是 | 在第 i 行**之前**插入 |
@@ -186,6 +189,8 @@ tf <command> [options] [content-source]
 ```
 
 ### 追加内容（三种方式）
+
+> 1.2.0 起，append 的目标不存在时会自动创建（需 --parents 才建中间目录），不用先 create。
 
 ```powershell
 # 方式 1：管道（适合 ASCII，注意 PowerShell 代码页）
