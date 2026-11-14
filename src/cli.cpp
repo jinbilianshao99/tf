@@ -45,6 +45,7 @@ Verb ParseVerb(const std::wstring& v) {
     if (v == L"mkdir") return Verb::Mkdir;
     if (v == L"create") return Verb::Create;
     if (v == L"count") return Verb::Count;
+    if (v == L"stat") return Verb::Stat;
     if (v == L"read") return Verb::Read;
     if (v == L"append") return Verb::Append;
     if (v == L"insert") return Verb::Insert;
@@ -161,6 +162,7 @@ Options ParseArgs(int argc, wchar_t** argv) {
             if (o.has_line) Usage("this command does not take --line");
             break;
         case Verb::Count:
+        case Verb::Stat:
             break;
         case Verb::Read:
             if (!o.has_line) o.line = 1;
@@ -193,6 +195,7 @@ void PrintUsage() {
         "  mkdir   <dir>                  create directory (multi-level, idempotent)\n"
         "  create  -f <file>              create empty file (idempotent)\n"
         "  count   -f <file>              print number of lines\n"
+        "  stat    -f <file>              print lines/bytes/bom/encoding on one line\n"
         "  read    -f <file> [-n i] [-m k]\n"
         "                                 print lines i..i+k-1 with original EOL\n"
         "  append  -f <file>              append N lines at EOF (O(1), no rewrite)\n"
@@ -239,7 +242,7 @@ void PrintUsage() {
 }
 
 void PrintVersion() {
-    static const char* kText = "tf 1.1.0\n";
+    static const char* kText = "tf 1.2.0\n";
     HANDLE h = ::GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD wrote = 0;
     if (h != nullptr && h != INVALID_HANDLE_VALUE) {

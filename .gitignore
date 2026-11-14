@@ -31,3 +31,4 @@ __pycache__/
 # never commit credentials
 _tok*
 *.tmp
+_*/

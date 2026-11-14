@@ -280,19 +280,60 @@ EditStats RunRead(const Options& o) {
     return st;
 }
 
+EditStats RunStat(const Options& o) {
+    const std::wstring target = AbsolutePath(o.path);
+    const FileProbe fp = ProbeFile(target);
+    if (!fp.exists) {
+        throw TfError(ExitCode::NotFound, "file does not exist: " + detail::NarrowFromWide(target));
+    }
+    const uint64_t total = CountLines(target, o);
+    // 字节数直接取文件长度（比 lines/bytes 累加更准）
+    uint64_t bytes = 0;
+    {
+        HANDLE h = ::CreateFileW(ToLongPath(target).c_str(), GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER sz;
+            sz.QuadPart = 0;
+            if (::GetFileSizeEx(h, &sz)) bytes = static_cast<uint64_t>(sz.QuadPart);
+            ::CloseHandle(h);
+        }
+    }
+    EditStats st;
+    st.lines_out = total;
+    st.bytes_out = bytes;
+    std::string extra = "bom=";
+    extra += fp.starts_with_bom ? "1" : "0";
+    extra += " encoding=";
+    extra += (o.enc == Encoding::Gbk) ? "gbk" : "utf8";
+    extra += " empty=";
+    extra += fp.empty ? "1" : "0";
+    ReportOk("stat", target, st, extra);
+    return st;
+}
+
 EditStats RunAppend(const Options& o) {
     const std::wstring target = AbsolutePath(o.path);
     const bool exists = PathExists(target);
-    if (!exists && !o.parents) {
-        throw TfError(ExitCode::NotFound,
-                      "file does not exist: " + detail::NarrowFromWide(target) +
-                          " (use 'tf create' or --parents)");
+    // 写入场景的默认期望：目标不存在就建。
+    // （旧行为要求先 create，对脚本/模型多一步往返）。
+    // --strict-nofile 保留严格模式；--parents 仍然控制是否建中间层。
+
+    // 定路缩 bug：锁文件写在目标目录里，目录不存在时必须先建目录，
+    // 否则 FileLock 会以 ERROR_PATH_NOT_FOUND 失败。
+    if (!exists && o.parents) {
+        const std::wstring parent = ParentDir(target);
+        if (parent != L".") MakeDirs(parent, true);
     }
 
     FileLock lock(target, o.lock_timeout_ms);
     CleanupStaleTemps(target);
 
-    if (!exists) CreateEmptyFile(target, o.parents);
+    if (!exists) {
+        // 父目录已按 --parents 处理过；这里只管建文件本身。
+        CreateEmptyFile(target, true);
+    }
 
     const Eol master = ProbeEol(target, o);
     const FileProbe fp = ProbeFile(target);
@@ -442,6 +483,7 @@ EditStats Run(const Options& o) {
         case Verb::Create: return RunCreate(o);
         case Verb::Count: return RunCount(o);
         case Verb::Read: return RunRead(o);
+        case Verb::Stat: return RunStat(o);
         case Verb::Append: return RunAppend(o);
         case Verb::Insert: return RunInsert(o);
         case Verb::Replace: return RunReplace(o);

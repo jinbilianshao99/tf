@@ -9,7 +9,7 @@
 
 namespace tf {
 
-enum class Verb { Mkdir, Create, Count, Read, Append, Insert, Replace, Delete, Help, Version };
+enum class Verb { Mkdir, Create, Count, Read, Stat, Append, Insert, Replace, Delete, Help, Version };
 
 struct Options {
     Verb verb = Verb::Help;

@@ -17,6 +17,7 @@ EditStats RunMkdir(const Options& o);
 EditStats RunCreate(const Options& o);
 EditStats RunCount(const Options& o);
 EditStats RunRead(const Options& o);
+EditStats RunStat(const Options& o);
 EditStats RunAppend(const Options& o);
 EditStats RunInsert(const Options& o);
 EditStats RunReplace(const Options& o);
