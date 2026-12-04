@@ -6,7 +6,7 @@
 
 一个用 C++17 写的单文件命令行工具，用于在 Windows 上**创建目录、创建文件，并对文本文件做逐行追加、插入、改写、删除**。
 
-> 当前版本 **1.5.0（M3）**。M1/M2 完成文件数据安全与边界行为加固；M3 将核心实现拆分为 `tf_core`，统一 CMake Presets/CTest、静态分析开关、Windows CI、版本元数据与 CPack 发布流程。
+> 当前版本 **1.5.1（M3.1）**。在 M1/M2 数据安全与边界加固、M3 工程化的基础上，M3.1 将 CMake/Ninja 作为跨 IDE 的统一入口，提供 CLion、VS Code、Visual Studio 和命令行工作流，并增加 Linux + MinGW-w64 Windows 交叉编译配置。
 
 > **核心理念：载荷永不走命令行参数。**
 > 内容一律从标准输入或 --from <文件> 流式读入，因此完全绕开 cmd.exe 的 8191 字符限制。
@@ -91,7 +91,7 @@ $big | .\tf.exe append -f a.txt
 
 - **零第三方依赖**，仅链接 Windows 系统组件 KERNEL32.dll 与 OLE32.dll
 - **静态链接 CRT**，产物可直接复制到任意 Windows 10/11 x64 机器
-- **MSVC `/W4` 警告级别**；M2 版本需在 Windows/MSVC 环境完成实际构建后确认警告状态
+- **编译器警告**：MSVC `/W4`，Clang/GCC `-Wall -Wextra -Wpedantic`
 - **98 条自动化断言（含 M1/M2 回归）+ 4,000+ 随机差分测试**
 
 ---
@@ -100,31 +100,34 @@ $big | .\tf.exe append -f a.txt
 
 ### 1. 构建
 
-```bat
+推荐使用 CMake + Ninja；CLion、VS Code、Visual Studio 或命令行共用同一套工程配置：
+
+```powershell
 git clone <repo-url>
 cd tf
-build.bat
+cmake --preset windows-ninja-release
+cmake --build --preset windows-ninja-release --parallel
 ```
 
-构建产物 tf.exe 会出现在项目根目录。
+构建产物位于 `out\build\windows-ninja-release\tf.exe`。
 
-**前置条件**：Visual Studio 2022 且安装「使用 C++ 的桌面开发」工作负载。
+**前置条件**：CMake 3.21+、Ninja，以及 Windows C++ 工具链（MSVC Build Tools + Windows SDK，或 MinGW-w64）。不要求安装完整 Visual Studio IDE。
 
-build.bat 通过 vswhere 自动定位工具链，**不依赖 PATH 配置**。
+CLion / VS Code 的配置步骤见 [开发环境指南](docs/IDE_GUIDE.zh-CN.md)。
 
 ### 2. 验证
 
 ```powershell
-.\tf.exe --version
-# tf 1.5.0
+.\out\build\windows-ninja-release\tf.exe --version
+# tf 1.5.1
 
-.\tf.exe --help
+.\out\build\windows-ninja-release\tf.exe --help
 ```
 
 ### 3. 三十秒上手
 
 ```powershell
-$tf = '.\tf.exe'
+$tf = '.\out\build\windows-ninja-release\tf.exe'
 
 # 建目录（多级、幂等）
 & $tf mkdir D:\proj\logs\2026 --parents
@@ -355,48 +358,73 @@ if ($n -gt 0) { & $tf delete -f big.txt -n 1 -m $n }
 
 ## 构建
 
-### 一键构建
+### 推荐：CMake + Ninja（IDE 无关）
 
-```bat
-build.bat
+Windows x64 Release：
+
+```powershell
+cmake --preset windows-ninja-release
+cmake --build --preset windows-ninja-release --parallel
 ```
 
-`build.bat` 使用 CMake Presets 配置 Visual Studio 2022 x64，输出目录为 `out\build\windows-msvc-release`，并为兼容旧用法复制 `tf.exe` 到项目根目录。最低要求 CMake 3.21。
+Debug：
 
-### Debug / Release Presets
+```powershell
+cmake --preset windows-ninja-debug
+cmake --build --preset windows-ninja-debug --parallel
+```
+
+构建目录分别为 `out/build/windows-ninja-release` 和 `out/build/windows-ninja-debug`。CLion 和 VS Code 可直接读取 `CMakePresets.json`，不需要 `.sln`、`.vcxproj` 或两套独立构建脚本。
+
+### 其他编译器 / 生成器
+
+| 场景 | Configure Preset | 说明 |
+|---|---|---|
+| Windows + MSVC + Ninja | `windows-ninja-release` | 默认推荐，不需要 Visual Studio IDE |
+| Windows + MinGW-w64 + Ninja | `windows-ninja-mingw-release` | 需将 MinGW `bin` 和 Ninja 加入 PATH |
+| Windows + Visual Studio Generator | `windows-vs2022-release` | 可选多配置生成器 |
+| Linux + MinGW-w64 交叉编译 | `linux-mingw-release` | 生成 Windows PE `.exe`，不能作为 Linux 程序运行 |
+
+Linux 交叉编译：
+
+```bash
+cmake --preset linux-mingw-release
+cmake --build --preset linux-mingw-release --parallel
+```
+
+### 快捷脚本
 
 ```bat
-cmake --preset windows-msvc-debug
-cmake --build --preset windows-msvc-debug --parallel
-
-cmake --preset windows-msvc-release
-cmake --build --preset windows-msvc-release --parallel
+build.bat         rem Release
+build.bat debug   rem Debug (MSVC/Ninja)
 ```
+
+脚本优先使用当前 shell/IDE 已配置的编译器；未发现编译器时会尝试定位 MSVC Build Tools 并初始化 x64 环境。要求 CMake 与 Ninja 在 PATH 中。
 
 ### 可选质量检查
 
-```bat
-cmake --preset windows-msvc-release -DTF_ENABLE_MSVC_ANALYZE=ON
-cmake --build --preset windows-msvc-release --parallel
+MSVC 静态分析：
+
+```powershell
+cmake --preset windows-ninja-release -DTF_ENABLE_MSVC_ANALYZE=ON
+cmake --build --preset windows-ninja-release --parallel
 ```
 
-也可以配置 `-DTF_WARNINGS_AS_ERRORS=ON` 启用警告即错误；`-DTF_ENABLE_CLANG_TIDY=ON` 会要求系统已安装 `clang-tidy`。
+警告即错误：追加 `-DTF_WARNINGS_AS_ERRORS=ON`。Clang-Tidy：追加 `-DTF_ENABLE_CLANG_TIDY=ON`，并确保已安装 `clang-tidy`。
 
 ### 编译选项
 
 | 选项 | 值 | 说明 |
 |---|---|---|
 | C++ 标准 | C++17 | 必须 |
-| 警告 | /W4 /permissive- | CI 构建输出用于跟踪告警；可选开启 `/WX` |
-| 字符集 | /utf-8 | 源码与执行字符集均为 UTF-8 |
-| 运行库 | /MT | 静态链接，产物无需 VC++ 运行时 |
-| 优化 | /O2 /GL + /LTCG | Release |
-
----
+| MSVC 警告 | `/W4 /permissive-` | 可选 `/WX` |
+| GCC/Clang 警告 | `-Wall -Wextra -Wpedantic` | 可选 `-Werror` |
+| MSVC 字符集 | `/utf-8` | 源码与执行字符集均为 UTF-8 |
+| MSVC 运行库 | `/MT` | 静态链接，发布产物不依赖 VC++ 运行时 |
 
 ## 测试
 
-**Windows 构建依赖**：Visual Studio 2022「使用 C++ 的桌面开发」、CMake 3.21+；运行 PowerShell 回归需要 Windows PowerShell 5.1 或 PowerShell 7，差分 fuzz 需要 Python 3。
+**Windows 构建依赖**：CMake 3.21+、Ninja、Windows C++ 工具链；运行 PowerShell 回归需要 Windows PowerShell 5.1 或 PowerShell 7，差分 fuzz 需要 Python 3。完整 CLion/VS Code 配置见 [开发环境指南](docs/IDE_GUIDE.zh-CN.md)。
 
 ```bat
 tests\run_all_tests.bat          rem quick：常规回归 + 0.15 GB 深度 + 400×2 fuzz
@@ -406,10 +434,10 @@ tests\run_all_tests.bat full     rem quick + 1 GB 深度 + 2000×2 fuzz
 测试已由 CTest 统一编排。也可以按标签单独运行：
 
 ```bat
-ctest --test-dir out\build\windows-msvc-release -C Release --output-on-failure -L quick
-ctest --test-dir out\build\windows-msvc-release -C Release --output-on-failure -L "quick|full"
-ctest --test-dir out\build\windows-msvc-release -C Release --output-on-failure -L regression
-ctest --test-dir out\build\windows-msvc-release -C Release --output-on-failure -L fuzz
+ctest --preset windows-ninja-quick
+ctest --preset windows-ninja-full
+ctest --test-dir out\build\windows-ninja-release --output-on-failure -L regression
+ctest --test-dir out\build\windows-ninja-release --output-on-failure -L fuzz
 ```
 
 CTest 自动把当前构建的 `tf.exe` 路径通过 `TF_EXE` 传给 PowerShell/Python 测试，不依赖源码根目录中的旧可执行文件。
@@ -466,7 +494,7 @@ CTest 会逐项显示通过/失败状态和对应标签。所有选定测试通�
 
 ## 发布打包
 
-在 Windows + Visual Studio 2022 环境执行：
+在 Windows + Ninja + 可用 C++ 工具链环境执行（不要求完整 Visual Studio IDE）：
 
 ```bat
 package.bat
@@ -474,10 +502,10 @@ package.bat
 
 脚本先构建并运行 quick 测试，再通过 CPack 生成：
 
-- `tf-1.5.0-windows-x64.zip`：`tf.exe`、README、`MANUAL.zh-CN.md` 中文手册、M3 发布记录和许可证。
-- `tf-1.5.0-source.zip`：由 `scripts/package_source.py` 按文件白名单生成，包含源码、构建配置、测试和文档；排除 `.git`、IDE 缓存、构建产物与测试临时目录。
+- `tf-1.5.1-windows-x64.zip`：`tf.exe`、README、`MANUAL.zh-CN.md` 中文手册、M3 与 M3.1 发布记录和许可证。
+- `tf-1.5.1-source.zip`：由 `scripts/package_source.py` 按文件白名单生成，包含源码、构建配置、测试和文档；排除 `.git`、IDE 缓存、构建产物与测试临时目录。
 
-GitHub Actions 在 Windows Server 2022 上执行构建和 CTest；普通 push/PR 运行 quick，手动触发工作流运行 quick + full，并上传两个 ZIP 产物。
+GitHub Actions 在 Windows Server 2022 上使用 Ninja + MSVC 运行构建和 CTest；另有 Ubuntu + MinGW-w64 交叉编译作业，用于验证 Windows PE 目标的 GCC 构建兼容性。普通 push/PR 运行 quick，手动触发工作流运行 quick + full。
 
 ---
 
@@ -486,15 +514,19 @@ GitHub Actions 在 Windows Server 2022 上执行构建和 CTest；普通 push/PR
 ```
 tf\
 ├── CMakeLists.txt          构建、CTest、CPack 配置
-├── CMakePresets.json       MSVC Debug/Release Presets
+├── CMakePresets.json       Ninja / Visual Studio / MinGW Presets
 ├── .clang-tidy             可选 clang-tidy 检查集合
 ├── package.bat             构建、测试与 ZIP 发布
-├── build.bat               一键构建（vswhere 定位工具链）
+├── build.bat               Ninja 一键构建（自动初始化可用编译器）
+├── .vscode\                VS Code 推荐扩展、任务和调试配置
+├── cmake\toolchains\      Linux MinGW-w64 交叉编译工具链
+├── docs\IDE_GUIDE.zh-CN.md CLion / VS Code / 命令行指南
 ├── README.md               本文件
 ├── 使用手册.md              完整手册（1,300+ 行）
 ├── LICENSE                 MIT 许可证
 ├── M3迭代记录.md            M3 工程化变更记录
-├── .github\workflows\windows.yml  Windows CI
+├── M3.1-IDE迭代记录.md      跨 IDE 构建优化记录
+├── .github\workflows\build.yml  Windows CI
 ├── scripts\package_source.py 源码白名单打包器
 ├── .gitignore
 ├── src\
