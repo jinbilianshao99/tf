@@ -1,21 +1,28 @@
-# build output
+# Build output
 /build/
 /cmake-build-*/
+/out/
+
+# Per-developer CMake preset overrides
+/CMakeUserPresets.json
+
+# Binary and compiler artifacts
 *.exe
-*.obj
+*.dll
 *.pdb
+*.obj
+*.lib
 *.ilk
 *.exp
-*.lib
 
-# IDE
+# IDE local state
 /.idea/
 /.vs/
 *.user
 *.sln
 *.vcxproj*
 
-# test scratch directories
+# Test scratch directories
 /_t/
 /_deep/
 /_docs/
@@ -25,13 +32,8 @@
 __pycache__/
 *.pyc
 
-# local logs
+# Local logs and temporary files
 *.log
-
-# never commit credentials
-_tok*
 *.tmp
+_tok*
 _*/
-
-# CMake preset build and release packages
-/out/
