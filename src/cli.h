@@ -31,6 +31,18 @@ struct Options {
     size_t max_line = 64ull * 1024 * 1024;
     uint32_t lock_timeout_ms = 0;
     bool backup = false;
+    // Distinguish explicitly supplied options from defaults for command-scope validation.
+    bool has_encoding_option = false;
+    bool has_eol_option = false;
+    bool has_bom_option = false;
+    bool has_parents_option = false;
+    bool has_dry_run_option = false;
+    bool has_strict_option = false;
+    bool has_flush_every_option = false;
+    bool has_max_line_option = false;
+    bool has_lock_timeout_option = false;
+    bool has_backup_option = false;
+    bool has_count_option = false;
     std::wstring backup_suffix = L".bak";
 };
 
