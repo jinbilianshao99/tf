@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(tf VERSION 1.5.0 DESCRIPTION "Windows streaming line-oriented text file editor" LANGUAGES CXX)
+project(tf VERSION 1.5.1 DESCRIPTION "Windows streaming line-oriented text file editor" LANGUAGES CXX)
 
 include(CTest)
 include(GNUInstallDirs)
@@ -8,6 +8,11 @@ option(TF_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(TF_ENABLE_MSVC_ANALYZE "Enable MSVC /analyze static analysis" OFF)
 option(TF_ENABLE_CLANG_TIDY "Run clang-tidy during compilation" OFF)
 option(TF_ENABLE_TESTING "Register tf regression and integration tests" ${BUILD_TESTING})
+
+if(NOT WIN32)
+  message(FATAL_ERROR
+    "tf is a Windows-native application (Win32 API). Configure a Windows target; on Linux, use the linux-mingw-release preset for a MinGW-w64 cross-build.")
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -49,6 +54,9 @@ target_link_libraries(tf_core PUBLIC ole32)
 add_executable(tf src/main.cpp)
 target_link_libraries(tf PRIVATE tf_core)
 target_compile_definitions(tf PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_link_options(tf PRIVATE -municode -static -static-libgcc -static-libstdc++)
+endif()
 
 foreach(target IN ITEMS tf_core tf)
   target_compile_features(${target} PUBLIC cxx_std_17)
@@ -93,6 +101,7 @@ install(FILES README.md LICENSE DESTINATION .)
 # Give Chinese documents ASCII archive names for broad ZIP/Windows tooling compatibility.
 install(FILES 使用手册.md DESTINATION . RENAME MANUAL.zh-CN.md)
 install(FILES M3迭代记录.md DESTINATION . RENAME M3-RELEASE-NOTES.md)
+install(FILES M3.1-IDE迭代记录.md DESTINATION . RENAME M3.1-RELEASE-NOTES.md)
 
 set(CPACK_PACKAGE_NAME "tf")
 set(CPACK_PACKAGE_VENDOR "tf project")
@@ -106,24 +115,31 @@ include(CPack)
 
 if(TF_ENABLE_TESTING AND BUILD_TESTING)
   enable_testing()
+  find_package(Python3 COMPONENTS Interpreter QUIET)
 
-  add_test(NAME smoke.version COMMAND $<TARGET_FILE:tf> --version)
-  set_tests_properties(smoke.version PROPERTIES
-    PASS_REGULAR_EXPRESSION "tf ${PROJECT_VERSION}"
-    LABELS "quick;smoke"
-    TIMEOUT 10
-  )
+  # Executable smoke/integration tests can only run when the build host is Windows.
+  if(NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME smoke.version COMMAND $<TARGET_FILE:tf> --version)
+    set_tests_properties(smoke.version PROPERTIES
+      PASS_REGULAR_EXPRESSION "tf ${PROJECT_VERSION}"
+      LABELS "quick;smoke"
+      TIMEOUT 10
+    )
 
-  add_test(NAME smoke.help COMMAND $<TARGET_FILE:tf> --help)
-  set_tests_properties(smoke.help PROPERTIES
-    PASS_REGULAR_EXPRESSION "COMMANDS"
-    LABELS "quick;smoke"
-    TIMEOUT 10
-  )
+    add_test(NAME smoke.help COMMAND $<TARGET_FILE:tf> --help)
+    set_tests_properties(smoke.help PROPERTIES
+      PASS_REGULAR_EXPRESSION "COMMANDS"
+      LABELS "quick;smoke"
+      TIMEOUT 10
+    )
+  else()
+    message(STATUS "Cross-compiling for Windows: executable tests are not registered on the build host")
+  endif()
 
-  if(WIN32)
+  # PowerShell tests are native-Windows-only. Cross-compilation still builds the PE executable,
+  # while runtime tests are executed by the Windows CI job.
+  if(WIN32 AND CMAKE_HOST_WIN32 AND NOT CMAKE_CROSSCOMPILING)
     find_program(TF_POWERSHELL_EXE NAMES pwsh powershell powershell.exe pwsh.exe)
-    find_package(Python3 COMPONENTS Interpreter QUIET)
 
     if(TF_POWERSHELL_EXE)
       function(tf_add_powershell_test test_name script_name labels)
@@ -147,7 +163,6 @@ if(TF_ENABLE_TESTING AND BUILD_TESTING)
       tf_add_powershell_test(regression.documentation "docs_tests.ps1" "quick;docs")
       tf_add_powershell_test(regression.deep_quick "deep_tests.ps1" "quick;deep" -Gigabytes 0.15)
 
-      # Separate registration is used for the full 1 GB profile.
       add_test(NAME regression.deep_full
         COMMAND "${CMAKE_COMMAND}" -E env "TF_EXE=$<TARGET_FILE:tf>"
                 "${TF_POWERSHELL_EXE}" -NoLogo -NoProfile -NonInteractive
@@ -161,7 +176,7 @@ if(TF_ENABLE_TESTING AND BUILD_TESTING)
         TIMEOUT 1800
       )
     else()
-      message(WARNING "PowerShell was not found; PowerShell regression tests are not registered")
+      message(WARNING "PowerShell was not found; Windows PowerShell regression tests are not registered")
     endif()
 
     if(Python3_Interpreter_FOUND)
@@ -196,18 +211,20 @@ if(TF_ENABLE_TESTING AND BUILD_TESTING)
     else()
       message(WARNING "Python 3 was not found; differential fuzz tests are not registered")
     endif()
+  elseif(WIN32)
+    message(STATUS "Windows runtime tests are skipped during cross-compilation")
+  endif()
 
-    if(Python3_Interpreter_FOUND)
-      add_test(NAME release.metadata
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/release_metadata.py"
-                "${CMAKE_CURRENT_SOURCE_DIR}" "${PROJECT_VERSION}")
-      set_tests_properties(release.metadata PROPERTIES
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        LABELS "quick;release"
-        TIMEOUT 10
-      )
-    endif()
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME release.metadata
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/release_metadata.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}" "${PROJECT_VERSION}")
+    set_tests_properties(release.metadata PROPERTIES
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      LABELS "quick;release"
+      TIMEOUT 10
+    )
   else()
-    message(STATUS "Windows integration tests are only registered on Windows hosts")
+    message(WARNING "Python 3 was not found; release metadata test is not registered")
   endif()
 endif()
