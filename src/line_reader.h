@@ -41,7 +41,7 @@ struct LineView {
 //   空文件   -> 无行
 //   "\n"    -> ["" Lf]
 // 首 3 字节为 UTF-8 BOM 时跳过并置 hasBom()。
-// 单行字节数超过 max_line 抛 TfError(ExitCode::Encoding)。
+// 单行正文字节数超过 max_line 抛 TfError(ExitCode::Encoding)，CRLF 行结束符不计入正文长度。
 // 解码失败抛 TfError(ExitCode::Encoding，含行号与偏移)。
 class LineStream {
 public:

@@ -1,5 +1,6 @@
 #include "line_writer.h"
 
+#include <limits>
 #include <string>
 
 #include "errors.h"
@@ -32,7 +33,10 @@ struct LineWriter::Impl {
 
     void emit(const char* p, size_t n) {
         if (n == 0) return;
-        bytes += n;
+        if (n > std::numeric_limits<uint64_t>::max() - bytes) {
+            throw TfError(ExitCode::OutOfRange, "output byte counter overflow");
+        }
+        bytes += static_cast<uint64_t>(n);
         if (n >= kBufCap) {
             drain();
             sink->write(p, n);
@@ -81,6 +85,9 @@ LineWriter::~LineWriter() = default;
 
 void LineWriter::writeLine(std::string_view utf8, Eol eol) {
     Impl& s = *p_;
+    if (s.lines == std::numeric_limits<uint64_t>::max()) {
+        throw TfError(ExitCode::OutOfRange, "output line counter overflow");
+    }
     s.emitBomOnce();
     size_t bad = 0;
     if (!EncodeFromUtf8(utf8, s.enc, s.scratch, bad)) {

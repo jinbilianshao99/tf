@@ -1,6 +1,7 @@
 #include "line_reader.h"
 
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "errors.h"
@@ -31,36 +32,91 @@ struct LineStream::Impl {
     Eol dominant = Eol::None;
     bool dominant_set = false;
 
-    // 保证 buf 至少还有 1 字节可读；返回 false 表示无更多数据
+    bool accountRead(size_t got) {
+        if (got > std::numeric_limits<uint64_t>::max() - bytes_read) {
+            throw TfError(ExitCode::OutOfRange, "input byte counter overflow");
+        }
+        bytes_read += static_cast<uint64_t>(got);
+        return got != 0;
+    }
+
+    // 保证 buf 至少还有 1 字节可读；返回 false 表示无更多数据。
     bool fill() {
         if (buf_lo < buf_hi) return true;
         if (eof) return false;
         if (buf.size() < kReadChunk) buf.resize(kReadChunk);
         const size_t got = src->read(buf.data(), buf.size());
-        bytes_read += got;
         buf_lo = 0;
         buf_hi = got;
-        if (got == 0) {
+        if (!accountRead(got)) {
             eof = true;
             return false;
         }
         return true;
     }
 
+    [[noreturn]] void throwLineTooLong() const {
+        const uint64_t next_line = lineno == std::numeric_limits<uint64_t>::max()
+                                       ? lineno
+                                       : lineno + 1;
+        throw TfError(ExitCode::Encoding,
+                      "line " + std::to_string(next_line) + " exceeds --max-line (" +
+                          std::to_string(max_line) + " bytes)");
+    }
+
+    // 在扩容前检查，避免超长无换行输入先占用大量内存再失败。
+    void appendRaw(const char* data, size_t count, bool line_terminated = false) {
+        if (count > std::numeric_limits<size_t>::max() - acc.size()) throwLineTooLong();
+        const size_t raw_size = acc.size() + count;
+        const bool ends_with_cr = count > 0 ? data[count - 1] == '\r'
+                                             : (!acc.empty() && acc.back() == '\r');
+        size_t content_size = raw_size;
+        if (line_terminated && ends_with_cr) {
+            // CRLF 的 CR 属于行结束符，不占正文的 --max-line 字节额度。
+            --content_size;
+        } else if (!line_terminated && ends_with_cr && raw_size == max_line + 1) {
+            // 暂存一个可能属于 CRLF 的尾部 CR，暂不计入正文；若后续不是 LF
+            // 或到达 EOF，next() 会将它按正文处理并执行最终长度检查。
+            --content_size;
+        }
+        if (content_size > max_line || raw_size > max_line + 1) throwLineTooLong();
+        if (raw_size > kMaxRawAllowed + 1) {
+            throw TfError(ExitCode::Encoding, "line exceeds the 512 MiB hard limit");
+        }
+        acc.insert(acc.end(), data, data + count);
+    }
+
     void checkBom() {
         if (bom_checked) return;
+        // ReadFile on pipes is allowed to return fewer bytes than requested. Keep
+        // collecting the prefix until we have 3 bytes or have observed EOF.
+        if (!fill()) {
+            bom_checked = true;
+            return;
+        }
+        while (buf_hi - buf_lo < kUtf8BomLen && !eof) {
+            if (buf_lo > 0) {
+                const size_t remaining = buf_hi - buf_lo;
+                if (remaining > 0) {
+                    std::memmove(buf.data(), buf.data() + buf_lo, remaining);
+                }
+                buf_lo = 0;
+                buf_hi = remaining;
+            }
+            const size_t room = buf.size() - buf_hi;
+            if (room == 0) break;
+            const size_t got = src->read(buf.data() + buf_hi, room);
+            if (!accountRead(got)) {
+                eof = true;
+                break;
+            }
+            buf_hi += got;
+        }
         bom_checked = true;
-        // 只在文件真正开始时判定
-        if (!fill()) return;
         if (buf_hi - buf_lo >= kUtf8BomLen &&
             std::memcmp(buf.data() + buf_lo, kUtf8Bom, kUtf8BomLen) == 0) {
             has_bom = true;
             buf_lo += kUtf8BomLen;
-        } else if (buf_hi - buf_lo < kUtf8BomLen) {
-            // 数据不足以判定，且已 EOF：不可能有 BOM
-            return;
-        } else {
-            return;
         }
     }
 };
@@ -88,33 +144,21 @@ bool LineStream::next(LineView& out) {
         const void* hit = std::memchr(base, '\n', avail);
         if (hit != nullptr) {
             const size_t upto = static_cast<size_t>(static_cast<const char*>(hit) - base);
-            s.acc.insert(s.acc.end(), base, base + upto);
+            s.appendRaw(base, upto, true);
             s.buf_lo += upto + 1;
             saw_lf = true;
             break;
         }
-        s.acc.insert(s.acc.end(), base, base + avail);
+        s.appendRaw(base, avail);
         s.buf_lo = s.buf_hi;
-        if (s.acc.size() > s.max_line) {
-            throw TfError(ExitCode::Encoding,
-                          "line " + std::to_string(s.lineno + 1) + " exceeds --max-line (" +
-                              std::to_string(s.max_line) + " bytes)");
-        }
     }
 
     if (!saw_lf && s.acc.empty()) {
         // 无数据：EOF
         return false;
     }
-
-    if (s.acc.size() > s.max_line) {
-        throw TfError(ExitCode::Encoding,
-                      "line " + std::to_string(s.lineno + 1) + " exceeds --max-line (" +
-                          std::to_string(s.max_line) + " bytes)");
-    }
-    if (s.acc.size() > kMaxRawAllowed) {
-        throw TfError(ExitCode::Encoding, "line too large");
-    }
+    // 没有 LF 时，末尾 CR 是正文而不是 CRLF 的一部分。
+    if (!saw_lf && s.acc.size() > s.max_line) s.throwLineTooLong();
 
     Eol eol = Eol::None;
     std::string_view raw;
@@ -136,10 +180,15 @@ bool LineStream::next(LineView& out) {
     if (!DecodeToUtf8(raw, s.enc, s.decoded, bad)) {
         throw TfError(ExitCode::Encoding,
                       "invalid " + std::string(s.enc == Encoding::Utf8 ? "UTF-8" : "GBK") +
-                          " byte sequence at line " + std::to_string(s.lineno + 1) +
+                          " byte sequence at line " +
+                          std::to_string(s.lineno == std::numeric_limits<uint64_t>::max()
+                                             ? s.lineno : s.lineno + 1) +
                           ", byte offset " + std::to_string(bad));
     }
 
+    if (s.lineno == std::numeric_limits<uint64_t>::max()) {
+        throw TfError(ExitCode::OutOfRange, "line counter overflow");
+    }
     ++s.lineno;
     out.utf8 = std::string_view(s.decoded.data(), s.decoded.size());
     out.eol = eol;
