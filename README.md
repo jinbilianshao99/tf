@@ -6,7 +6,7 @@
 
 一个用 C++17 写的单文件命令行工具，用于在 Windows 上**创建目录、创建文件，并对文本文件做逐行追加、插入、改写、删除**。
 
-> 当前版本 **1.2.0**。相对 1.1.0：新增 stat 命令；append 目标不存在时自动创建；修复 --parents 在目标目录不存在时锁文件先于目录创建的 bug。
+> 当前版本 **1.3.0（M1）**。在 1.2.0 基础上加固文件事务与安全：锁内重新验证行号、临时文件独占创建、禁止 append 自追加、GBK 严格转换，并修复 dry-run 的文件系统副作用。
 
 > **核心理念：载荷永不走命令行参数。**
 > 内容一律从标准输入或 --from <文件> 流式读入，因此完全绕开 cmd.exe 的 8191 字符限制。
@@ -89,11 +89,11 @@ $big | .\tf.exe append -f a.txt
 
 ### 工程质量
 
-- **零第三方依赖**，只链接 KERNEL32.dll
+- **零第三方依赖**，仅链接 Windows 系统组件 KERNEL32.dll 与 OLE32.dll
 - **静态链接 CRT**，产物可直接复制到任意 Windows 10/11 x64 机器
 - **单文件 214 KB**
 - **/W4 零警告**
-- **71 条自动化断言 + 4,000+ 随机差分测试**
+- **81 条自动化断言（含 M1 安全回归）+ 4,000+ 随机差分测试**
 
 ---
 
@@ -117,7 +117,7 @@ build.bat 通过 vswhere 自动定位工具链，**不依赖 PATH 配置**。
 
 ```powershell
 .\tf.exe --version
-# tf 1.0.0
+# tf 1.3.0
 
 .\tf.exe --help
 ```
@@ -392,6 +392,7 @@ tests\run_all_tests.bat full     rem 完整档（1 GB fixture，模糊 2000 例�
 | 套件 | 规模 | 内容 |
 |---|---|---|
 | run_tests.ps1 | 41 条 | 字节级功能与边界断言 |
+| m1_regression.ps1 | 10 项检查 | 目录语义、dry-run、副作用、同文件追加、GBK 严格转换与回滚 |
 | deep_tests.ps1 | 12 条 | 规模（1 GB）、内存、并发、崩溃安全 |
 | fuzz.py + model.py | 4,000+ 用例 | 与独立 Python 参考模型逐字节比对 |
 | docs_tests.ps1 | 18 条 | 校验使用手册的每条行为声明 |
@@ -400,6 +401,7 @@ tests\run_all_tests.bat full     rem 完整档（1 GB fixture，模糊 2000 例�
 
 ```
   regression : passed 41, failed 0
+  M1 safety  : passed 10, failed 0 (hard-link case may skip on unsupported filesystems)
   docs       : passed 18, failed 0
   deep       : passed 12, failed 0
   fuzz       : 400 random cases agreed with the reference model
