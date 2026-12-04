@@ -17,12 +17,13 @@ FIXED_FILES = {
     "M1优化记录.md",
     "M2迭代记录.md",
     "M3迭代记录.md",
+    "M3.1-IDE迭代记录.md",
     "README.md",
     "build.bat",
     "package.bat",
     "使用手册.md",
 }
-SOURCE_DIRS = {".github", "scripts", "src", "tests"}
+SOURCE_DIRS = {".github", ".vscode", "cmake", "docs", "scripts", "src", "tests"}
 EXCLUDED_DIRS = {
     ".git", ".idea", ".vs", "__pycache__", "build", "out",
     "_t", "_m1", "_m2", "_deep", "_docs", "_bench", "_smoke",
@@ -55,7 +56,7 @@ def iter_files() -> list[Path]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", type=Path, default=ROOT / "out" / f"tf-{project_version()}-source.zip")
+    parser.add_argument("--output", type=Path, default=ROOT / "out" / "packages" / f"tf-{project_version()}-source.zip")
     args = parser.parse_args()
     output = args.output if args.output.is_absolute() else ROOT / args.output
     output.parent.mkdir(parents=True, exist_ok=True)
