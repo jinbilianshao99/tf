@@ -1,9 +1,9 @@
-# M2 regressions: numeric bounds, short-read BOM detection, bounded line growth,
+﻿# M2 regressions: numeric bounds, short-read BOM detection, bounded line growth,
 # metadata errors, quiet semantics and command-scoped option validation.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $root = Split-Path -Parent $PSScriptRoot
-$tf = Join-Path $root 'tf.exe'
+$tf = if ([string]::IsNullOrWhiteSpace($env:TF_EXE)) { Join-Path $root 'tf.exe' } else { $env:TF_EXE }
 $work = Join-Path $root '_m2'
 if (-not (Test-Path $tf)) { throw "tf.exe not found; run build.bat first" }
 if (Test-Path $work) { Remove-Item -Recurse -Force $work }

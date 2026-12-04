@@ -2,7 +2,7 @@
 # Run: powershell -ExecutionPolicy Bypass -File .\tests\run_tests.ps1
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$tf   = Join-Path $root 'tf.exe'
+$tf = if ([string]::IsNullOrWhiteSpace($env:TF_EXE)) { Join-Path $root 'tf.exe' } else { $env:TF_EXE }
 $work = Join-Path $root '_t'
 
 if (-not (Test-Path $tf)) { throw "tf.exe not found at $tf; run build.bat first" }

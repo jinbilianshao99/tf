@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $root = Split-Path -Parent $PSScriptRoot
-$tf   = Join-Path $root "tf.exe"
+$tf = if ([string]::IsNullOrWhiteSpace($env:TF_EXE)) { Join-Path $root 'tf.exe' } else { $env:TF_EXE }
 $work = Join-Path $root "_deep"
 
 if (-not (Test-Path $tf)) { throw "tf.exe not found; run build.bat first" }

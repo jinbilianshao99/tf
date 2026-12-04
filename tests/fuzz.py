@@ -22,7 +22,7 @@ import model
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-TF = os.path.join(ROOT, "tf.exe")
+TF = os.environ.get("TF_EXE", os.path.join(ROOT, "tf.exe"))
 BOM = b"\xef\xbb\xbf"
 
 ATOMS_LATIN = ["a", "bb", "c", "", "dd", "e f", "1234", "ghi"]
