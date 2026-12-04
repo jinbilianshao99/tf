@@ -6,7 +6,7 @@
 
 一个用 C++17 写的单文件命令行工具，用于在 Windows 上**创建目录、创建文件，并对文本文件做逐行追加、插入、改写、删除**。
 
-> 当前版本 **1.4.0（M2）**。在 M1 文件安全加固基础上，补齐整数溢出检查、管道分片 BOM 识别、预分配前的行长度限制（CRLF 不计入正文）、严格文件元数据错误处理、quiet 输出语义和命令级参数校验。
+> 当前版本 **1.5.0（M3）**。M1/M2 完成文件数据安全与边界行为加固；M3 将核心实现拆分为 `tf_core`，统一 CMake Presets/CTest、静态分析开关、Windows CI、版本元数据与 CPack 发布流程。
 
 > **核心理念：载荷永不走命令行参数。**
 > 内容一律从标准输入或 --from <文件> 流式读入，因此完全绕开 cmd.exe 的 8191 字符限制。
@@ -116,7 +116,7 @@ build.bat 通过 vswhere 自动定位工具链，**不依赖 PATH 配置**。
 
 ```powershell
 .\tf.exe --version
-# tf 1.4.0
+# tf 1.5.0
 
 .\tf.exe --help
 ```
@@ -361,20 +361,33 @@ if ($n -gt 0) { & $tf delete -f big.txt -n 1 -m $n }
 build.bat
 ```
 
-### 手动 CMake
+`build.bat` 使用 CMake Presets 配置 Visual Studio 2022 x64，输出目录为 `out\build\windows-msvc-release`，并为兼容旧用法复制 `tf.exe` 到项目根目录。最低要求 CMake 3.21。
+
+### Debug / Release Presets
 
 ```bat
-call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
+cmake --preset windows-msvc-debug
+cmake --build --preset windows-msvc-debug --parallel
+
+cmake --preset windows-msvc-release
+cmake --build --preset windows-msvc-release --parallel
 ```
+
+### 可选质量检查
+
+```bat
+cmake --preset windows-msvc-release -DTF_ENABLE_MSVC_ANALYZE=ON
+cmake --build --preset windows-msvc-release --parallel
+```
+
+也可以配置 `-DTF_WARNINGS_AS_ERRORS=ON` 启用警告即错误；`-DTF_ENABLE_CLANG_TIDY=ON` 会要求系统已安装 `clang-tidy`。
 
 ### 编译选项
 
 | 选项 | 值 | 说明 |
 |---|---|---|
 | C++ 标准 | C++17 | 必须 |
-| 警告 | /W4 /permissive- | 当前零警告 |
+| 警告 | /W4 /permissive- | CI 构建输出用于跟踪告警；可选开启 `/WX` |
 | 字符集 | /utf-8 | 源码与执行字符集均为 UTF-8 |
 | 运行库 | /MT | 静态链接，产物无需 VC++ 运行时 |
 | 优化 | /O2 /GL + /LTCG | Release |
@@ -383,10 +396,23 @@ cmake --build build
 
 ## 测试
 
+**Windows 构建依赖**：Visual Studio 2022「使用 C++ 的桌面开发」、CMake 3.21+；运行 PowerShell 回归需要 Windows PowerShell 5.1 或 PowerShell 7，差分 fuzz 需要 Python 3。
+
 ```bat
-tests\run_all_tests.bat          rem 快速档（约 2 分钟）
-tests\run_all_tests.bat full     rem 完整档（1 GB fixture，模糊 2000 例）
+tests\run_all_tests.bat          rem quick：常规回归 + 0.15 GB 深度 + 400×2 fuzz
+tests\run_all_tests.bat full     rem quick + 1 GB 深度 + 2000×2 fuzz
 ```
+
+测试已由 CTest 统一编排。也可以按标签单独运行：
+
+```bat
+ctest --test-dir out\build\windows-msvc-release -C Release --output-on-failure -L quick
+ctest --test-dir out\build\windows-msvc-release -C Release --output-on-failure -L "quick|full"
+ctest --test-dir out\build\windows-msvc-release -C Release --output-on-failure -L regression
+ctest --test-dir out\build\windows-msvc-release -C Release --output-on-failure -L fuzz
+```
+
+CTest 自动把当前构建的 `tf.exe` 路径通过 `TF_EXE` 传给 PowerShell/Python 测试，不依赖源码根目录中的旧可执行文件。
 
 六个套件：
 
@@ -399,17 +425,7 @@ tests\run_all_tests.bat full     rem 完整档（1 GB fixture，模糊 2000 例�
 | fuzz.py + model.py | 4,000+ 用例 | 与独立 Python 参考模型逐字节比对 |
 | docs_tests.ps1 | 18 条 | 校验使用手册的每条行为声明 |
 
-全部通过时的输出：
-
-```
-  regression : passed 41, failed 0
-  M1 safety  : passed 10, failed 0 (hard-link case may skip on unsupported filesystems)
-  M2 boundary: passed 17, failed 0
-  docs       : passed 18, failed 0
-  deep       : passed 12, failed 0
-  fuzz       : 400 random cases agreed with the reference model
-  ==> ALL SUITES PASSED
-```
+CTest 会逐项显示通过/失败状态和对应标签。所有选定测试通过后，CTest 报告 `100% tests passed`，`tests\run_all_tests.bat` 额外输出 `[test] ALL SELECTED TESTS PASSED.`。具体测试数量取决于配置时是否检测到 PowerShell 与 Python 3。
 
 测试覆盖的关键边界：EOL 混合保真、BOM 只写一次、末行无换行、负索引、越界、并发锁冲突、--dry-run 零副作用、--backup、Unicode 与 261 字符路径、改写中被强杀后文件完整性。
 
@@ -448,15 +464,38 @@ tests\run_all_tests.bat full     rem 完整档（1 GB fixture，模糊 2000 例�
 
 ---
 
+## 发布打包
+
+在 Windows + Visual Studio 2022 环境执行：
+
+```bat
+package.bat
+```
+
+脚本先构建并运行 quick 测试，再通过 CPack 生成：
+
+- `tf-1.5.0-windows-x64.zip`：`tf.exe`、README、`MANUAL.zh-CN.md` 中文手册、M3 发布记录和许可证。
+- `tf-1.5.0-source.zip`：由 `scripts/package_source.py` 按文件白名单生成，包含源码、构建配置、测试和文档；排除 `.git`、IDE 缓存、构建产物与测试临时目录。
+
+GitHub Actions 在 Windows Server 2022 上执行构建和 CTest；普通 push/PR 运行 quick，手动触发工作流运行 quick + full，并上传两个 ZIP 产物。
+
+---
+
 ## 项目结构
 
 ```
 tf\
-├── CMakeLists.txt          构建配置
+├── CMakeLists.txt          构建、CTest、CPack 配置
+├── CMakePresets.json       MSVC Debug/Release Presets
+├── .clang-tidy             可选 clang-tidy 检查集合
+├── package.bat             构建、测试与 ZIP 发布
 ├── build.bat               一键构建（vswhere 定位工具链）
 ├── README.md               本文件
 ├── 使用手册.md              完整手册（1,300+ 行）
 ├── LICENSE                 MIT 许可证
+├── M3迭代记录.md            M3 工程化变更记录
+├── .github\workflows\windows.yml  Windows CI
+├── scripts\package_source.py 源码白名单打包器
 ├── .gitignore
 ├── src\
 │   ├── main.cpp            wmain 入口、异常到退出码映射
@@ -478,7 +517,8 @@ tf\
     ├── docs_tests.ps1      文档行为校验（18 条）
     ├── fuzz.py             差分模糊测试驱动
     ├── model.py            独立参考模型（Python 重写的语义规格）
-    └── run_all_tests.bat   一键运行全部套件
+    ├── release_metadata.py 版本/文档/Presets 一致性检查
+    └── run_all_tests.bat   CTest 快速/完整测试入口
 ```
 
 23 个源文件，约 2,200 行 C++。
