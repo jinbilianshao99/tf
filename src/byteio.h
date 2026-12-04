@@ -34,20 +34,25 @@ struct FileProbe {
 };
 FileProbe ProbeFile(const std::wstring& path);
 
-enum class SinkMode { Truncate, Append };
+enum class SinkMode { Append };
 
 class FileByteSink final : public ByteSink {
 public:
     FileByteSink(const std::wstring& path, SinkMode mode);
+    // 原子独占创建临时文件；若名称已存在，返回 nullptr 并设置 already_exists。
+    static std::unique_ptr<FileByteSink> TryCreateExclusive(const std::wstring& path,
+                                                            bool& already_exists);
     ~FileByteSink() override;
     FileByteSink(const FileByteSink&) = delete;
     FileByteSink& operator=(const FileByteSink&) = delete;
 
     void write(const char* p, size_t n) override;
     void flush() override;
+    uint64_t sizeBytes() const;
     const std::wstring& path() const { return path_; }
 
 private:
+    FileByteSink(const std::wstring& path, void* handle);
     std::wstring path_;
     void* handle_ = nullptr;
 };

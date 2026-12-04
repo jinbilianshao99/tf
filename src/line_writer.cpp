@@ -56,7 +56,12 @@ struct LineWriter::Impl {
             case BomPolicy::Strip: write_bom = false; break;
             case BomPolicy::Keep: write_bom = bom_probe ? bom_probe() : false; break;
         }
-        if (write_bom) emit(kUtf8Bom, kUtf8BomLen);
+        if (write_bom) {
+            if (enc == Encoding::Gbk) {
+                throw TfError(ExitCode::Usage, "UTF-8 BOM is not valid for --encoding gbk");
+            }
+            emit(kUtf8Bom, kUtf8BomLen);
+        }
     }
 };
 

@@ -123,15 +123,24 @@ bool DecodeToUtf8(std::string_view bytes, Encoding enc, std::string& out, size_t
         return true;
     }
     if (!IsValidGbk(bytes, bad_offset)) return false;
-    const int nw = ::MultiByteToWideChar(kGbkCodePage, 0, bytes.data(),
+    const int nw = ::MultiByteToWideChar(kGbkCodePage, MB_ERR_INVALID_CHARS, bytes.data(),
                                          static_cast<int>(bytes.size()), nullptr, 0);
     if (nw <= 0) {
         bad_offset = 0;
         return false;
     }
     std::wstring w(static_cast<size_t>(nw), L'\0');
-    ::MultiByteToWideChar(kGbkCodePage, 0, bytes.data(), static_cast<int>(bytes.size()), w.data(), nw);
+    const int converted = ::MultiByteToWideChar(kGbkCodePage, MB_ERR_INVALID_CHARS, bytes.data(),
+                                                static_cast<int>(bytes.size()), w.data(), nw);
+    if (converted != nw) {
+        bad_offset = 0;
+        return false;
+    }
     out = WideToUtf8(w);
+    if (!w.empty() && out.empty()) {
+        bad_offset = 0;
+        return false;
+    }
     return true;
 }
 
@@ -150,15 +159,25 @@ bool EncodeFromUtf8(std::string_view utf8, Encoding enc, std::string& out, size_
         bad_offset = 0;
         return false;
     }
-    const int nb = ::WideCharToMultiByte(kGbkCodePage, 0, w.data(), static_cast<int>(w.size()),
-                                         nullptr, 0, nullptr, nullptr);
-    if (nb <= 0) {
+    // CP936 不是 Unicode 编码：禁止 best-fit 映射，并检查默认字符替换。
+    // 否则 emoji、部分扩展汉字等可能悄悄变成 '?'，造成不可逆的数据损坏。
+    BOOL used_default = FALSE;
+    const DWORD flags = WC_NO_BEST_FIT_CHARS;
+    const int nb = ::WideCharToMultiByte(kGbkCodePage, flags, w.data(), static_cast<int>(w.size()),
+                                         nullptr, 0, nullptr, &used_default);
+    if (nb <= 0 || used_default) {
         bad_offset = 0;
         return false;
     }
     out.assign(static_cast<size_t>(nb), '\0');
-    ::WideCharToMultiByte(kGbkCodePage, 0, w.data(), static_cast<int>(w.size()), out.data(), nb,
-                          nullptr, nullptr);
+    used_default = FALSE;
+    const int written = ::WideCharToMultiByte(kGbkCodePage, flags, w.data(), static_cast<int>(w.size()),
+                                               out.data(), nb, nullptr, &used_default);
+    if (written != nb || used_default) {
+        out.clear();
+        bad_offset = 0;
+        return false;
+    }
     return true;
 }
 

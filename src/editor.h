@@ -10,6 +10,7 @@ struct EditStats {
     uint64_t lines_in = 0;
     uint64_t lines_out = 0;
     uint64_t bytes_out = 0;
+    bool no_op = false;
 };
 
 // 命令实现。全部在失败时抛 TfError，不返回错误码。

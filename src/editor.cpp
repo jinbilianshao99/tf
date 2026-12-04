@@ -2,8 +2,11 @@
 
 #include <windows.h>
 
+#include <exception>
+#include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "atomic_win.h"
 #include "byteio.h"
@@ -54,7 +57,8 @@ void ReportOk(const char* verb, const std::wstring& path, const EditStats& st,
 int64_t ResolveLine(int64_t spec, uint64_t total) {
     if (spec > 0) return spec;
     if (spec < 0) {
-        const uint64_t from_end = static_cast<uint64_t>(-spec);
+        // 避免 -INT64_MIN 的有符号溢出。
+        const uint64_t from_end = static_cast<uint64_t>(-(spec + 1)) + 1;
         if (from_end > total) return 0;
         return static_cast<int64_t>(total - from_end + 1);
     }
@@ -86,87 +90,186 @@ Eol ProbeEol(const std::wstring& target, const Options& o) {
 // 会留下半截数据。记录原始长度，异常时截断回去；成功时 release。
 class AppendRollback {
 public:
-    AppendRollback(std::wstring path, uint64_t original_size, bool enabled)
-        : path_(std::move(path)), size_(original_size), enabled_(enabled) {}
+    AppendRollback(std::wstring path, uint64_t original_size, bool enabled, bool remove_on_rollback)
+        : path_(std::move(path)), size_(original_size), enabled_(enabled),
+          remove_on_rollback_(remove_on_rollback) {}
     ~AppendRollback() {
         if (!enabled_ || released_) return;
-        HANDLE h = ::CreateFileW(ToLongPath(path_).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                                 FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return;
-        LARGE_INTEGER pos;
-        pos.QuadPart = static_cast<LONGLONG>(size_);
-        if (::SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) {
-            ::SetEndOfFile(h);
-        }
-        ::CloseHandle(h);
+        try { rollback(); } catch (...) { /* 显式异常路径会报告；析构仅作最后兜底。 */ }
     }
     AppendRollback(const AppendRollback&) = delete;
     AppendRollback& operator=(const AppendRollback&) = delete;
+
+    void rollback() {
+        if (!enabled_ || released_) return;
+        HANDLE h = ::CreateFileW(ToLongPath(path_).c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            const DWORD e = ::GetLastError();
+            ThrowWin32(ExitCode::Io, L"cannot open file for append rollback '" + path_ + L"'", e);
+        }
+        LARGE_INTEGER pos{};
+        pos.QuadPart = static_cast<LONGLONG>(size_);
+        if (!::SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) || !::SetEndOfFile(h) ||
+            !::FlushFileBuffers(h)) {
+            const DWORD e = ::GetLastError();
+            ::CloseHandle(h);
+            ThrowWin32(ExitCode::Io, L"cannot restore original file length for '" + path_ + L"'", e);
+        }
+        ::CloseHandle(h);
+        if (remove_on_rollback_ && !::DeleteFileW(ToLongPath(path_).c_str())) {
+            const DWORD e = ::GetLastError();
+            if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) {
+                ThrowWin32(ExitCode::Io, L"cannot remove newly created append target '" + path_ + L"'", e);
+            }
+        }
+        released_ = true;
+    }
+
     void release() { released_ = true; }
 
 private:
     std::wstring path_;
     uint64_t size_;
     bool enabled_;
+    bool remove_on_rollback_;
     bool released_ = false;
 };
 
 // tmp 文件的 RAII 守卫：任何中途失败（编码错误、-t 含换行、磁盘满）都不得留下残留。
 class TempGuard {
 public:
-    explicit TempGuard(std::wstring path) : path_(std::move(path)) {}
+    // rvalue 构造用于独立守卫；借用构造用于让守卫晚于文件句柄析构。
+    explicit TempGuard(std::wstring path)
+        : owned_path_(std::move(path)), path_(&owned_path_), armed_(!owned_path_.empty()) {}
+    TempGuard(const std::wstring& path, bool borrow) : path_(borrow ? &path : nullptr) {}
     ~TempGuard() {
-        if (!released_ && !path_.empty()) {
-            ::DeleteFileW(ToLongPath(path_).c_str());
+        if (armed_ && !released_ && path_ != nullptr && !path_->empty()) {
+            ::DeleteFileW(ToLongPath(*path_).c_str());
         }
     }
     TempGuard(const TempGuard&) = delete;
     TempGuard& operator=(const TempGuard&) = delete;
+    void arm() { armed_ = true; }
     void release() { released_ = true; }
 
 private:
-    std::wstring path_;
+    std::wstring owned_path_;
+    const std::wstring* path_ = nullptr;
+    bool armed_ = false;
     bool released_ = false;
 };
 
 // 所有重写类命令共用的骨架：锁 -> 建 tmp -> 流式遍历并按 plan 改写 -> 原子替换。
 struct RewritePlan {
-    int64_t target = 0;  // 绝对行号，1 起始
-    int64_t span = 1;    // 被替换/删除的行数；insert 时只作为插入点
+    int64_t requested_line = 0;  // CLI 行号，允许负数
+    int64_t span = 1;
     bool is_insert = false;
+    bool clamp_span = false;     // delete 非 strict 时将越界范围截到 EOF
+    bool ignore_past_eof = false; // delete 非 strict 且起点越过 EOF 时按 no-op 处理
 };
 
-EditStats RewriteFile(const Options& o, const RewritePlan& plan, ContentSource& content,
-                       uint64_t total, bool ends_with_lf) {
+EditStats RewriteFile(const Options& o, RewritePlan plan, ContentSource& content) {
     const std::wstring target = AbsolutePath(o.path);
-    FileLock lock(target, o.lock_timeout_ms);
-    CleanupStaleTemps(target);
+    std::unique_ptr<FileLock> lock;
+    if (!o.dry_run) {
+        lock = std::make_unique<FileLock>(target, o.lock_timeout_ms);
+        CleanupStaleTemps(target);
+    }
 
+    // 任何依赖行数的判断都必须在锁内完成，避免并发编辑导致旧行号被用于新文件。
+    const uint64_t total_u = CountLines(target, o);
+    if (total_u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        throw TfError(ExitCode::OutOfRange, "file has more lines than the supported line-number range");
+    }
+    const int64_t total = static_cast<int64_t>(total_u);
+    const FileProbe fp = ProbeFile(target);
+    if (!fp.exists) {
+        throw TfError(ExitCode::NotFound, "file does not exist: " + detail::NarrowFromWide(target));
+    }
+    if (o.enc == Encoding::Gbk && o.bom == BomPolicy::Add) {
+        throw TfError(ExitCode::Usage, "UTF-8 BOM cannot be added when --encoding gbk is selected");
+    }
+    if (o.enc == Encoding::Gbk && o.bom == BomPolicy::Keep && fp.starts_with_bom) {
+        throw TfError(ExitCode::Encoding,
+                      "file has a UTF-8 BOM but --encoding gbk was selected; use --bom strip or --encoding utf8");
+    }
+
+    if (plan.is_insert) {
+        if (plan.requested_line < 0) {
+            plan.requested_line = ResolveLine(plan.requested_line, total_u);
+        }
+        const bool insert_out_of_range =
+            plan.requested_line <= 0 ||
+            (total == std::numeric_limits<int64_t>::max()
+                 ? plan.requested_line > total
+                 : plan.requested_line > total + 1);
+        if (insert_out_of_range) ThrowRange(plan.requested_line);
+    } else {
+        const int64_t resolved = ResolveLine(plan.requested_line, total_u);
+        if (resolved <= 0 || resolved > total) {
+            if (plan.ignore_past_eof && !o.strict && resolved > total) {
+                EditStats no_op;
+                no_op.no_op = true;
+                return no_op;
+            }
+            ThrowRange(plan.requested_line);
+        }
+        plan.requested_line = resolved;
+        if (plan.span < 1) ThrowRange(plan.requested_line);
+        const int64_t available = total - plan.requested_line + 1;
+        if (plan.span > available) {
+            if (!plan.clamp_span || o.strict) ThrowRange(plan.requested_line);
+            plan.span = available;
+        }
+    }
+
+    const int64_t target_line = plan.requested_line;
+    const uint64_t span_end_u = plan.is_insert
+        ? static_cast<uint64_t>(target_line)
+        : static_cast<uint64_t>(target_line) + static_cast<uint64_t>(plan.span) - 1;
     const Eol master = ProbeEol(target, o);
-    const std::wstring tmp = TempSiblingPath(target);
-    TempGuard tmp_guard(tmp);
-    EditStats st;
 
-    // 被替换区间的末行就是文件末行，且原文件末尾没有换行 ->
-    // 替换内容的最后一行也必须不带行尾，否则会凭空多出一个换行（T-15）。
+    std::wstring tmp;
+    // 必须先于 sink 声明：异常退出时先关闭文件句柄，再由守卫删除临时文件。
+    TempGuard tmp_guard(tmp, true);
+    std::unique_ptr<ByteSink> sink;
+    std::unique_ptr<FileByteSink> temp_sink;
+    if (o.dry_run) {
+        sink = std::make_unique<NullByteSink>();
+    } else {
+        bool created = false;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            tmp = TempSiblingPath(target);
+            bool collision = false;
+            temp_sink = FileByteSink::TryCreateExclusive(tmp, collision);
+            if (temp_sink) {
+                created = true;
+                tmp_guard.arm();
+                break;
+            }
+            if (!collision) break;
+        }
+        if (!created) {
+            throw TfError(ExitCode::Io, "could not allocate a unique temporary sibling file");
+        }
+        sink = std::move(temp_sink);
+    }
+    EditStats st;
+    // 被替换区间到达 EOF 且原末行无换行时，替换内容最后一行也不加行尾。
     const bool replaced_span_reaches_eof =
-        !plan.is_insert && plan.target + plan.span - 1 == static_cast<int64_t>(total);
+        !plan.is_insert && span_end_u == total_u;
     const Eol content_last_eol =
-        (replaced_span_reaches_eof && !ends_with_lf) ? Eol::None : master;
-    // 插入点落在文件末尾之后，且原末行没有换行 -> 先补一个行尾，否则会与末行粘连（T-14 的 insert 等价物）。
+        (replaced_span_reaches_eof && !fp.ends_with_lf) ? Eol::None : master;
     const bool insert_needs_fixup =
-        plan.is_insert && plan.target > static_cast<int64_t>(total) && !ends_with_lf && total > 0;
+        plan.is_insert && static_cast<uint64_t>(target_line) > total_u && !fp.ends_with_lf && total_u > 0;
 
     {
         LineStream reader(OpenFileSource(target), o.enc, o.max_line);
-        std::unique_ptr<ByteSink> sink =
-            o.dry_run ? std::unique_ptr<ByteSink>(new NullByteSink())
-                      : std::unique_ptr<ByteSink>(new FileByteSink(tmp, SinkMode::Truncate));
         LineWriter writer(std::move(sink), o.enc, o.eol, o.bom,
                           [&reader] { return reader.hasBom(); }, o.flush_every);
 
         bool content_done = false;
-        // 保留最后一行不立即写出，以便沿用调用点决定的末尾行尾。
         auto emit_content = [&](Eol last_eol) {
             if (content_done) return;
             content_done = true;
@@ -184,28 +287,24 @@ EditStats RewriteFile(const Options& o, const RewritePlan& plan, ContentSource& 
         while (reader.next(line)) {
             ++st.lines_in;
             const int64_t ln = static_cast<int64_t>(line.lineno);
-
-            if (plan.target == ln) {
+            if (target_line == ln) {
                 if (plan.is_insert) {
-                    emit_content(master);  // 插在本行之前
+                    emit_content(master);
                 } else {
-                    emit_content(content_last_eol);  // 用 N 行替换本行（N=0 即删除）
-                    continue;                       // 本行不出原样
+                    emit_content(content_last_eol);
+                    continue;
                 }
-            } else if (!plan.is_insert && ln > plan.target &&
-                       ln <= plan.target + plan.span - 1) {
-                continue;  // 删除区间的其余行
+            } else if (!plan.is_insert && static_cast<uint64_t>(ln) > static_cast<uint64_t>(target_line) &&
+                       static_cast<uint64_t>(ln) <= span_end_u) {
+                continue;
             }
             writer.writeLine(line.utf8, line.eol);
         }
 
-        // insert 落在文件末尾之后（-n = count+1，或空文件上的 -n 1）
-        if (plan.is_insert && !content_done &&
-            plan.target > static_cast<int64_t>(st.lines_in)) {
+        if (plan.is_insert && !content_done && static_cast<uint64_t>(target_line) > st.lines_in) {
             if (insert_needs_fixup) writer.writeEol(master);
             emit_content(master);
         }
-
         writer.finish();
         st.lines_out = writer.linesWritten();
         st.bytes_out = writer.bytesWritten();
@@ -215,7 +314,6 @@ EditStats RewriteFile(const Options& o, const RewritePlan& plan, ContentSource& 
         ReportOk("dry-run", target, st, "no changes written");
         return st;
     }
-
     if (o.backup) BackupFile(target, o.backup_suffix);
     AtomicReplace(target, tmp);
     tmp_guard.release();
@@ -225,16 +323,18 @@ EditStats RewriteFile(const Options& o, const RewritePlan& plan, ContentSource& 
 }  // namespace
 
 EditStats RunMkdir(const Options& o) {
-    const bool created = MakeDirs(o.path, o.parents);
+    const bool created = MakeDirs(o.path, o.parents, o.dry_run);
     EditStats st;
-    ReportOk("mkdir", AbsolutePath(o.path), st, created ? "created=1" : "created=0 (already exists)");
+    ReportOk(o.dry_run ? "dry-run" : "mkdir", AbsolutePath(o.path), st,
+             created ? (o.dry_run ? "would-create=1" : "created=1") : "created=0 (already exists)");
     return st;
 }
 
 EditStats RunCreate(const Options& o) {
-    const bool created = CreateEmptyFile(o.path, o.parents);
+    const bool created = CreateEmptyFile(o.path, o.parents, o.dry_run);
     EditStats st;
-    ReportOk("create", AbsolutePath(o.path), st, created ? "created=1" : "created=0 (already exists)");
+    ReportOk(o.dry_run ? "dry-run" : "create", AbsolutePath(o.path), st,
+             created ? (o.dry_run ? "would-create=1" : "created=1") : "created=0 (already exists)");
     return st;
 }
 
@@ -315,34 +415,47 @@ EditStats RunStat(const Options& o) {
 
 EditStats RunAppend(const Options& o) {
     const std::wstring target = AbsolutePath(o.path);
-    const bool exists = PathExists(target);
-    // 写入场景的默认期望：目标不存在就建。
-    // （旧行为要求先 create，对脚本/模型多一步往返）。
-    // --strict-nofile 保留严格模式；--parents 仍然控制是否建中间层。
+    const std::wstring parent = ParentDir(target);
+    std::unique_ptr<FileLock> lock;
 
-    // 定路缩 bug：锁文件写在目标目录里，目录不存在时必须先建目录，
-    // 否则 FileLock 会以 ERROR_PATH_NOT_FOUND 失败。
-    if (!exists && o.parents) {
-        const std::wstring parent = ParentDir(target);
-        if (parent != L".") MakeDirs(parent, true);
+    // 锁文件位于目标目录，因此只有真实写操作才创建父目录/锁文件。
+    if (!o.dry_run) {
+        if (!IsDirectory(parent)) {
+            if (o.parents) MakeDirs(parent, true);
+            else throw TfError(ExitCode::NotFound,
+                               "parent directory does not exist: " + detail::NarrowFromWide(parent) +
+                                   " (use --parents to create it)");
+        }
+        lock = std::make_unique<FileLock>(target, o.lock_timeout_ms);
+        CleanupStaleTemps(target);
+    } else if (o.parents) {
+        MakeDirs(parent, true, true);
+    } else if (!IsDirectory(parent)) {
+        throw TfError(ExitCode::NotFound,
+                      "parent directory does not exist: " + detail::NarrowFromWide(parent) +
+                          " (use --parents to create it)");
     }
 
-    FileLock lock(target, o.lock_timeout_ms);
-    CleanupStaleTemps(target);
-
-    if (!exists) {
-        // 父目录已按 --parents 处理过；这里只管建文件本身。
-        CreateEmptyFile(target, true);
+    if (PathExists(target) && IsDirectory(target)) {
+        throw TfError(ExitCode::Io, "append target is a directory: " + detail::NarrowFromWide(target));
+    }
+    bool exists = PathExists(target);
+    FileProbe fp = exists ? ProbeFile(target) : FileProbe{};
+    if (o.enc == Encoding::Gbk && (o.bom == BomPolicy::Add || fp.starts_with_bom)) {
+        throw TfError(ExitCode::Usage, "UTF-8 BOM is incompatible with append using --encoding gbk");
     }
 
-    const Eol master = ProbeEol(target, o);
-    const FileProbe fp = ProbeFile(target);
-    const bool needs_eol_fixup = fp.exists && !fp.empty && !fp.ends_with_lf;
-    const bool is_empty = !fp.exists || fp.empty;
+    // 先打开内容源并做身份检查，再创建缺失目标，避免输入文件不存在/自追加时留下空目标。
+    std::unique_ptr<ContentSource> content =
+        MakeContentSource(o.text, o.from, o.enc, o.max_line);
+    if (exists && !o.from.empty() && o.from != L"-" && SameFileIdentity(target, o.from)) {
+        throw TfError(ExitCode::Usage, "append source and target refer to the same file");
+    }
 
-    // append 是就地写 EOF，改不了文件头：
-    //   - 非空文件 + --bom add  -> BOM 只能落在中段，必须拒绝而不是写坏文件
-    //   - 非空文件 + --bom strip -> 无法移除已有 BOM，同样拒绝
+    Eol master = exists ? ProbeEol(target, o) : Eol::CrLf;
+    bool needs_eol_fixup = fp.exists && !fp.empty && !fp.ends_with_lf;
+    bool is_empty = !fp.exists || fp.empty;
+
     if (!is_empty) {
         if (o.bom == BomPolicy::Add && !fp.starts_with_bom) {
             throw TfError(ExitCode::Usage,
@@ -356,48 +469,76 @@ EditStats RunAppend(const Options& o) {
         }
     }
 
-    std::unique_ptr<ContentSource> content =
-        MakeContentSource(o.text, o.from, o.enc, o.max_line);
+    uint64_t original_size = 0;
 
-    // 原始长度：失败时截断回滚，保证「出错不留半截数据」
-    const uint64_t original_size = [&]() -> uint64_t {
-        HANDLE h = ::CreateFileW(ToLongPath(target).c_str(), GENERIC_READ,
-                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return 0;
-        LARGE_INTEGER sz;
-        sz.QuadPart = 0;
-        ::GetFileSizeEx(h, &sz);
-        ::CloseHandle(h);
-        return static_cast<uint64_t>(sz.QuadPart);
-    }();
-    AppendRollback rollback(target, original_size, !o.dry_run);
-
-    EditStats st;
-    std::unique_ptr<ByteSink> sink =
-        o.dry_run ? std::unique_ptr<ByteSink>(new NullByteSink())
-                  : std::unique_ptr<ByteSink>(new FileByteSink(target, SinkMode::Append));
-    // 非空文件的 BOM（若有）已经在文件头里，追加点绝不能再写一枚；
-    // 只有空文件才由 --bom add 产生 BOM。source_has_bom 恒为 false。
-    const BomPolicy append_bom = is_empty ? o.bom : BomPolicy::Strip;
-    LineWriter writer(std::move(sink), o.enc, o.eol, append_bom, [] { return false; },
-                      o.flush_every);
-
-    LineView cv;
-    bool first = true;
-    while (content->next(cv)) {
-        if (first && needs_eol_fixup) {
-            // 原末行没有换行，先补一个行尾，否则新行会与它粘连
-            writer.writeEol(master);
-        }
-        writer.writeLine(cv.utf8, master);
-        first = false;
+    bool created_target = false;
+    if (!exists && !o.dry_run) {
+        created_target = CreateEmptyFile(target, false);
+        exists = true;
     }
-    writer.finish();
-    rollback.release();
-    st.lines_out = writer.linesWritten();
-    st.bytes_out = writer.bytesWritten();
-    ReportOk("append", target, st);
+    // 创建目标后立即安装清理守卫；后续探测若失败，也不会遗留空文件。
+    TempGuard created_target_guard(created_target ? target : std::wstring());
+
+    if (exists && !fp.exists) {
+        // CreateEmptyFile 可能因外部进程并发创建而返回 false，重新读取实际状态。
+        fp = ProbeFile(target);
+        master = ProbeEol(target, o);
+        needs_eol_fixup = fp.exists && !fp.empty && !fp.ends_with_lf;
+        is_empty = !fp.exists || fp.empty;
+        if (!created_target && !o.from.empty() && o.from != L"-" && SameFileIdentity(target, o.from)) {
+            throw TfError(ExitCode::Usage, "append source and target refer to the same file");
+        }
+        if (!is_empty && ((o.bom == BomPolicy::Add && !fp.starts_with_bom) ||
+                          (o.bom == BomPolicy::Strip && fp.starts_with_bom))) {
+            throw TfError(ExitCode::Usage, "requested BOM policy cannot be applied to the append target");
+        }
+        if (o.enc == Encoding::Gbk && (o.bom == BomPolicy::Add || fp.starts_with_bom)) {
+            throw TfError(ExitCode::Usage, "UTF-8 BOM is incompatible with append using --encoding gbk");
+        }
+    }
+
+    std::unique_ptr<ByteSink> sink;
+    if (o.dry_run) {
+        sink = std::make_unique<NullByteSink>();
+    } else {
+        auto file_sink = std::make_unique<FileByteSink>(target, SinkMode::Append);
+        original_size = file_sink->sizeBytes();  // 从已打开的独占写句柄读取，避免 size/open 之间的竞态。
+        sink = std::move(file_sink);
+    }
+    AppendRollback rollback(target, original_size, !o.dry_run, created_target);
+    created_target_guard.release();
+    EditStats st;
+    try {
+        const BomPolicy append_bom = is_empty ? o.bom : BomPolicy::Strip;
+        {
+            LineWriter writer(std::move(sink), o.enc, o.eol, append_bom, [] { return false; },
+                              o.flush_every);
+            LineView cv;
+            bool first = true;
+            while (content->next(cv)) {
+                if (first && needs_eol_fixup) writer.writeEol(master);
+                writer.writeLine(cv.utf8, master);
+                first = false;
+            }
+            writer.finish();
+            st.lines_out = writer.linesWritten();
+            st.bytes_out = writer.bytesWritten();
+        }
+        rollback.release();
+    } catch (...) {
+        const std::exception_ptr original = std::current_exception();
+        if (!o.dry_run) {
+            try {
+                rollback.rollback();
+            } catch (const std::exception& rollback_error) {
+                throw TfError(ExitCode::Io,
+                              std::string("append failed and rollback also failed: ") + rollback_error.what());
+            }
+        }
+        std::rethrow_exception(original);
+    }
+    ReportOk(o.dry_run ? "dry-run" : "append", target, st,
+             o.dry_run ? "no changes written" : std::string());
     return st;
 }
 
@@ -406,25 +547,13 @@ EditStats RunInsert(const Options& o) {
     if (!PathExists(target)) {
         throw TfError(ExitCode::NotFound, "file does not exist: " + detail::NarrowFromWide(target));
     }
-    const uint64_t total = CountLines(target, o);
-    int64_t resolved = 0;
-    if (o.line < 0) {
-        resolved = ResolveLine(o.line, total);
-        if (resolved == 0) ThrowRange(o.line);
-    } else {
-        resolved = o.line;
-        if (resolved == 0) ThrowRange(o.line);
-        if (static_cast<uint64_t>(resolved) > total + 1) ThrowRange(o.line);
-    }
-
     RewritePlan plan;
-    plan.target = resolved;
+    plan.requested_line = o.line;
     plan.is_insert = true;
     std::unique_ptr<ContentSource> content =
         MakeContentSource(o.text, o.from, o.enc, o.max_line);
-    const FileProbe fp = ProbeFile(target);
-    EditStats st = RewriteFile(o, plan, *content, total, fp.ends_with_lf);
-    if (!o.dry_run) ReportOk("insert", AbsolutePath(target), st);
+    EditStats st = RewriteFile(o, plan, *content);
+    if (!o.dry_run) ReportOk("insert", target, st);
     return st;
 }
 
@@ -433,18 +562,13 @@ EditStats RunReplace(const Options& o) {
     if (!PathExists(target)) {
         throw TfError(ExitCode::NotFound, "file does not exist: " + detail::NarrowFromWide(target));
     }
-    const uint64_t total = CountLines(target, o);
-    const int64_t resolved = ResolveLine(o.line, total);
-    if (resolved == 0 || static_cast<uint64_t>(resolved) > total) ThrowRange(o.line);
-
     RewritePlan plan;
-    plan.target = resolved;
+    plan.requested_line = o.line;
     plan.span = 1;
     std::unique_ptr<ContentSource> content =
         MakeContentSource(o.text, o.from, o.enc, o.max_line);
-    const FileProbe fp = ProbeFile(target);
-    EditStats st = RewriteFile(o, plan, *content, total, fp.ends_with_lf);
-    if (!o.dry_run) ReportOk("replace", AbsolutePath(target), st);
+    EditStats st = RewriteFile(o, plan, *content);
+    if (!o.dry_run) ReportOk("replace", target, st);
     return st;
 }
 
@@ -453,27 +577,14 @@ EditStats RunDelete(const Options& o) {
     if (!PathExists(target)) {
         throw TfError(ExitCode::NotFound, "file does not exist: " + detail::NarrowFromWide(target));
     }
-    const uint64_t total = CountLines(target, o);
-    const int64_t resolved = ResolveLine(o.line, total);
-    if (resolved == 0) ThrowRange(o.line);
-    if (static_cast<uint64_t>(resolved) > total) {
-        if (o.strict) ThrowRange(o.line);
-        return {};
-    }
-
-    int64_t span = o.count;
-    if (static_cast<uint64_t>(resolved + span - 1) > total) {
-        if (o.strict) ThrowRange(o.line);
-        span = static_cast<int64_t>(total) - resolved + 1;
-    }
-
     RewritePlan plan;
-    plan.target = resolved;
-    plan.span = span;
+    plan.requested_line = o.line;
+    plan.span = o.count;
+    plan.clamp_span = true;
+    plan.ignore_past_eof = true;
     EmptySource content;
-    const FileProbe fp = ProbeFile(target);
-    EditStats st = RewriteFile(o, plan, content, total, fp.ends_with_lf);
-    if (!o.dry_run) ReportOk("delete", AbsolutePath(target), st);
+    EditStats st = RewriteFile(o, plan, content);
+    if (!o.dry_run) ReportOk("delete", target, st, st.no_op ? "no-op=1" : std::string());
     return st;
 }
 
