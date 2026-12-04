@@ -6,7 +6,7 @@
 
 一个用 C++17 写的单文件命令行工具，用于在 Windows 上**创建目录、创建文件，并对文本文件做逐行追加、插入、改写、删除**。
 
-> 当前版本 **1.3.0（M1）**。在 1.2.0 基础上加固文件事务与安全：锁内重新验证行号、临时文件独占创建、禁止 append 自追加、GBK 严格转换，并修复 dry-run 的文件系统副作用。
+> 当前版本 **1.4.0（M2）**。在 M1 文件安全加固基础上，补齐整数溢出检查、管道分片 BOM 识别、预分配前的行长度限制（CRLF 不计入正文）、严格文件元数据错误处理、quiet 输出语义和命令级参数校验。
 
 > **核心理念：载荷永不走命令行参数。**
 > 内容一律从标准输入或 --from <文件> 流式读入，因此完全绕开 cmd.exe 的 8191 字符限制。
@@ -91,9 +91,8 @@ $big | .\tf.exe append -f a.txt
 
 - **零第三方依赖**，仅链接 Windows 系统组件 KERNEL32.dll 与 OLE32.dll
 - **静态链接 CRT**，产物可直接复制到任意 Windows 10/11 x64 机器
-- **单文件 214 KB**
-- **/W4 零警告**
-- **81 条自动化断言（含 M1 安全回归）+ 4,000+ 随机差分测试**
+- **MSVC `/W4` 警告级别**；M2 版本需在 Windows/MSVC 环境完成实际构建后确认警告状态
+- **98 条自动化断言（含 M1/M2 回归）+ 4,000+ 随机差分测试**
 
 ---
 
@@ -117,7 +116,7 @@ build.bat 通过 vswhere 自动定位工具链，**不依赖 PATH 配置**。
 
 ```powershell
 .\tf.exe --version
-# tf 1.3.0
+# tf 1.4.0
 
 .\tf.exe --help
 ```
@@ -275,10 +274,12 @@ if ($n -gt 0) { & $tf delete -f big.txt -n 1 -m $n }
 | --dry-run | | 关 | 只报告，不落盘 |
 | --strict | | 关 | 越界报错而非容忍 |
 | --flush-every <n> | | 0 | 每 n 行刷盘（0 = 结束时一次） |
-| --max-line <bytes> | | 64 MiB | 单行上限，超出报错而非 OOM |
+| --max-line <bytes> | | 64 MiB | 单行正文上限（CRLF 不计入），最大 512 MiB，扩容前检查 |
 | --lock-timeout <ms> | | 0 | 等锁时长（0 = 立即失败） |
-| --quiet | -q | 关 | 抑制非错误输出 |
+| --quiet | -q | 关 | 抑制标准输出（read/count/stat 的结果也隐藏），错误仍写 stderr |
 | --verbose | -v | 关 | 输出统计到 stderr |
+
+参数按命令作用域生效；不支持的选项会返回 usage 错误。完整作用域见《使用手册》§6.2。
 
 参数支持三种写法，可混用：-n 3、--line 3、--line=3。
 
@@ -387,12 +388,13 @@ tests\run_all_tests.bat          rem 快速档（约 2 分钟）
 tests\run_all_tests.bat full     rem 完整档（1 GB fixture，模糊 2000 例）
 ```
 
-四个套件：
+六个套件：
 
 | 套件 | 规模 | 内容 |
 |---|---|---|
 | run_tests.ps1 | 41 条 | 字节级功能与边界断言 |
 | m1_regression.ps1 | 10 项检查 | 目录语义、dry-run、副作用、同文件追加、GBK 严格转换与回滚 |
+| m2_regression.ps1 | 17 项检查（含多组参数场景） | 整数边界、分片 BOM、CRLF 行长边界、stat 错误、quiet 与 CLI 参数作用域 |
 | deep_tests.ps1 | 12 条 | 规模（1 GB）、内存、并发、崩溃安全 |
 | fuzz.py + model.py | 4,000+ 用例 | 与独立 Python 参考模型逐字节比对 |
 | docs_tests.ps1 | 18 条 | 校验使用手册的每条行为声明 |
@@ -402,6 +404,7 @@ tests\run_all_tests.bat full     rem 完整档（1 GB fixture，模糊 2000 例�
 ```
   regression : passed 41, failed 0
   M1 safety  : passed 10, failed 0 (hard-link case may skip on unsupported filesystems)
+  M2 boundary: passed 17, failed 0
   docs       : passed 18, failed 0
   deep       : passed 12, failed 0
   fuzz       : 400 random cases agreed with the reference model
