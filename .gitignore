@@ -32,3 +32,6 @@ __pycache__/
 _tok*
 *.tmp
 _*/
+
+# CMake preset build and release packages
+/out/

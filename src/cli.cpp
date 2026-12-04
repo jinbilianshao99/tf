@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "errors.h"
+#include "tf/version.h"
 
 namespace tf {
 namespace {
@@ -314,7 +315,7 @@ void PrintUsage() {
 }
 
 void PrintVersion() {
-    static const char* kText = "tf 1.4.0\n";
+    static const char* kText = "tf " TF_VERSION_STRING "\n";
     HANDLE h = ::GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD wrote = 0;
     if (h != nullptr && h != INVALID_HANDLE_VALUE) {
