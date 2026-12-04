@@ -1,7 +1,9 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 namespace tf {
@@ -31,6 +33,7 @@ struct FileProbe {
     bool empty = true;
     bool ends_with_lf = false;
     bool starts_with_bom = false;
+    uint64_t size_bytes = 0;
 };
 FileProbe ProbeFile(const std::wstring& path);
 
@@ -62,6 +65,9 @@ class NullByteSink final : public ByteSink {
 public:
     void write(const char* p, size_t n) override {
         (void)p;
+        if (n > std::numeric_limits<uint64_t>::max() - bytes_) {
+            throw std::overflow_error("dry-run byte counter overflow");
+        }
         bytes_ += static_cast<uint64_t>(n);
     }
     void flush() override {}

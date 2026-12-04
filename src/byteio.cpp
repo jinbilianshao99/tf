@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include "errors.h"
+#include "fs_win.h"
 #include "win_path.h"
 
 namespace tf {
@@ -89,7 +90,22 @@ std::unique_ptr<ByteSink> OpenStdoutSink() { return std::make_unique<StdoutSink>
 
 FileProbe ProbeFile(const std::wstring& path) {
     FileProbe out;
-    const std::wstring full = ToLongPath(AbsolutePath(path));
+    const std::wstring absolute = AbsolutePath(path);
+    const std::wstring full = ToLongPath(absolute);
+
+    // Distinguish a missing path from access/metadata errors. The old attribute-only
+    // check treated every GetFileAttributesW failure as "does not exist".
+    const DWORD attrs = ::GetFileAttributesW(full.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        const DWORD e = ::GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return out;
+        ThrowWin32(ExitCode::Io, L"cannot inspect file '" + path + L"'", e);
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        throw TfError(ExitCode::Io, "path is a directory, not a regular file: " +
+                                       detail::NarrowFromWide(absolute));
+    }
+
     HANDLE h = ::CreateFileW(full.c_str(), GENERIC_READ,
                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -100,12 +116,17 @@ FileProbe ProbeFile(const std::wstring& path) {
     }
     out.exists = true;
     LARGE_INTEGER size{};
-    if (!::GetFileSizeEx(h, &size) || size.QuadPart < 0) {
-        const DWORD e = (size.QuadPart < 0) ? ERROR_FILE_INVALID : ::GetLastError();
+    if (!::GetFileSizeEx(h, &size)) {
+        const DWORD e = ::GetLastError();
         ::CloseHandle(h);
         ThrowWin32(ExitCode::Io, L"cannot get file size for '" + path + L"'", e);
     }
-    out.empty = (size.QuadPart == 0);
+    if (size.QuadPart < 0) {
+        ::CloseHandle(h);
+        ThrowWin32(ExitCode::Io, L"invalid negative file size for '" + path + L"'", ERROR_FILE_INVALID);
+    }
+    out.size_bytes = static_cast<uint64_t>(size.QuadPart);
+    out.empty = (out.size_bytes == 0);
     if (!out.empty) {
         unsigned char head[3] = {0, 0, 0};
         DWORD head_got = 0;
