@@ -242,7 +242,7 @@ void PrintUsage() {
 }
 
 void PrintVersion() {
-    static const char* kText = "tf 1.2.0\n";
+    static const char* kText = "tf 1.3.0\n";
     HANDLE h = ::GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD wrote = 0;
     if (h != nullptr && h != INVALID_HANDLE_VALUE) {

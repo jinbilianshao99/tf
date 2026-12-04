@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(tf LANGUAGES CXX)
+project(tf VERSION 1.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -30,3 +30,6 @@ target_compile_options(tf PRIVATE
 )
 
 set_property(TARGET tf PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+# CoCreateGuid / StringFromGUID2 用于安全生成同目录临时文件名。
+target_link_libraries(tf PRIVATE ole32)
