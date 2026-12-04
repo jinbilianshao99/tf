@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -21,18 +22,27 @@
 namespace tf {
 namespace {
 
-void Out(const std::string& s) {
+void Out(const std::string& s, bool quiet = false) {
+    if (quiet || s.empty()) return;
     HANDLE h = ::GetStdHandle(STD_OUTPUT_HANDLE);
-    if (h == nullptr || h == INVALID_HANDLE_VALUE || s.empty()) return;
-    DWORD wrote = 0;
-    ::WriteFile(h, s.data(), static_cast<DWORD>(s.size()), &wrote, nullptr);
+    if (h == nullptr || h == INVALID_HANDLE_VALUE) return;
+    size_t offset = 0;
+    while (offset < s.size()) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(s.size() - offset, 0x40000000u));
+        DWORD wrote = 0;
+        if (!::WriteFile(h, s.data() + offset, chunk, &wrote, nullptr) || wrote == 0) {
+            ThrowWin32(ExitCode::Io, L"write to stdout failed", ::GetLastError());
+        }
+        offset += wrote;
+    }
 }
 
 // 成功时的结果行：让调用方（模型 / 脚本）能确认「哪个文件、变成什么样」。
 // 格式：OK <verb> <path> lines=<n> bytes=<n> [extra]
 // 失败时由 TfError 走 stderr，退出码非 0。
 void ReportOk(const char* verb, const std::wstring& path, const EditStats& st,
-              const std::string& extra = std::string()) {
+              const std::string& extra = std::string(), bool quiet = false) {
+    if (quiet) return;
     std::string line = "OK ";
     line += verb;
     line += " ";
@@ -311,7 +321,7 @@ EditStats RewriteFile(const Options& o, RewritePlan plan, ContentSource& content
     }
 
     if (o.dry_run) {
-        ReportOk("dry-run", target, st, "no changes written");
+        ReportOk("dry-run", target, st, "no changes written", o.quiet);
         return st;
     }
     if (o.backup) BackupFile(target, o.backup_suffix);
@@ -326,7 +336,7 @@ EditStats RunMkdir(const Options& o) {
     const bool created = MakeDirs(o.path, o.parents, o.dry_run);
     EditStats st;
     ReportOk(o.dry_run ? "dry-run" : "mkdir", AbsolutePath(o.path), st,
-             created ? (o.dry_run ? "would-create=1" : "created=1") : "created=0 (already exists)");
+             created ? (o.dry_run ? "would-create=1" : "created=1") : "created=0 (already exists)", o.quiet);
     return st;
 }
 
@@ -334,7 +344,7 @@ EditStats RunCreate(const Options& o) {
     const bool created = CreateEmptyFile(o.path, o.parents, o.dry_run);
     EditStats st;
     ReportOk(o.dry_run ? "dry-run" : "create", AbsolutePath(o.path), st,
-             created ? (o.dry_run ? "would-create=1" : "created=1") : "created=0 (already exists)");
+             created ? (o.dry_run ? "would-create=1" : "created=1") : "created=0 (already exists)", o.quiet);
     return st;
 }
 
@@ -344,7 +354,7 @@ EditStats RunCount(const Options& o) {
     EditStats st;
     st.lines_in = n;
     st.lines_out = n;
-    Out(std::to_string(n) + "\n");
+    Out(std::to_string(n) + "\n", o.quiet);
     return st;
 }
 
@@ -356,21 +366,32 @@ EditStats RunRead(const Options& o) {
     if (start == 0) ThrowRange(o.line);
     if (start < 0) {
         const uint64_t total = CountLines(target, o);
+        if (total > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            throw TfError(ExitCode::OutOfRange,
+                          "file has more lines than the supported negative line-number range");
+        }
         start = ResolveLine(o.line, total);
         if (start == 0) ThrowRange(o.line);
     }
-    const int64_t end = start + o.count - 1;
+    const uint64_t start_u = static_cast<uint64_t>(start);
+    const uint64_t count_minus_one = static_cast<uint64_t>(o.count - 1);
+    const uint64_t end_u = count_minus_one > std::numeric_limits<uint64_t>::max() - start_u
+                               ? std::numeric_limits<uint64_t>::max()
+                               : start_u + count_minus_one;
 
     LineStream reader(OpenFileSource(target), o.enc, o.max_line);
-    LineWriter writer(OpenStdoutSink(), Encoding::Utf8, EolPolicy::Keep, BomPolicy::Strip,
+    std::unique_ptr<ByteSink> read_sink;
+    if (o.quiet) read_sink = std::make_unique<NullByteSink>();
+    else read_sink = OpenStdoutSink();
+    LineWriter writer(std::move(read_sink), Encoding::Utf8, EolPolicy::Keep, BomPolicy::Strip,
                       [] { return false; }, 0);
     LineView line;
     bool any = false;
     while (reader.next(line)) {
         ++st.lines_in;
-        const int64_t ln = static_cast<int64_t>(line.lineno);
-        if (ln < start) continue;
-        if (ln > end) break;
+        const uint64_t ln = line.lineno;
+        if (ln < start_u) continue;
+        if (ln > end_u) break;
         writer.writeLine(line.utf8, line.eol);
         ++st.lines_out;
         any = true;
@@ -387,29 +408,17 @@ EditStats RunStat(const Options& o) {
         throw TfError(ExitCode::NotFound, "file does not exist: " + detail::NarrowFromWide(target));
     }
     const uint64_t total = CountLines(target, o);
-    // 字节数直接取文件长度（比 lines/bytes 累加更准）
-    uint64_t bytes = 0;
-    {
-        HANDLE h = ::CreateFileW(ToLongPath(target).c_str(), GENERIC_READ,
-                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            LARGE_INTEGER sz;
-            sz.QuadPart = 0;
-            if (::GetFileSizeEx(h, &sz)) bytes = static_cast<uint64_t>(sz.QuadPart);
-            ::CloseHandle(h);
-        }
-    }
+    // FileProbe guarantees metadata failures are surfaced instead of reporting bytes=0.
     EditStats st;
     st.lines_out = total;
-    st.bytes_out = bytes;
+    st.bytes_out = fp.size_bytes;
     std::string extra = "bom=";
     extra += fp.starts_with_bom ? "1" : "0";
     extra += " encoding=";
     extra += (o.enc == Encoding::Gbk) ? "gbk" : "utf8";
     extra += " empty=";
     extra += fp.empty ? "1" : "0";
-    ReportOk("stat", target, st, extra);
+    ReportOk("stat", target, st, extra, o.quiet);
     return st;
 }
 
@@ -538,7 +547,7 @@ EditStats RunAppend(const Options& o) {
         std::rethrow_exception(original);
     }
     ReportOk(o.dry_run ? "dry-run" : "append", target, st,
-             o.dry_run ? "no changes written" : std::string());
+             o.dry_run ? "no changes written" : std::string(), o.quiet);
     return st;
 }
 
@@ -553,7 +562,7 @@ EditStats RunInsert(const Options& o) {
     std::unique_ptr<ContentSource> content =
         MakeContentSource(o.text, o.from, o.enc, o.max_line);
     EditStats st = RewriteFile(o, plan, *content);
-    if (!o.dry_run) ReportOk("insert", target, st);
+    if (!o.dry_run) ReportOk("insert", target, st, std::string(), o.quiet);
     return st;
 }
 
@@ -568,7 +577,7 @@ EditStats RunReplace(const Options& o) {
     std::unique_ptr<ContentSource> content =
         MakeContentSource(o.text, o.from, o.enc, o.max_line);
     EditStats st = RewriteFile(o, plan, *content);
-    if (!o.dry_run) ReportOk("replace", target, st);
+    if (!o.dry_run) ReportOk("replace", target, st, std::string(), o.quiet);
     return st;
 }
 
@@ -584,7 +593,7 @@ EditStats RunDelete(const Options& o) {
     plan.ignore_past_eof = true;
     EmptySource content;
     EditStats st = RewriteFile(o, plan, content);
-    if (!o.dry_run) ReportOk("delete", target, st, st.no_op ? "no-op=1" : std::string());
+    if (!o.dry_run) ReportOk("delete", target, st, st.no_op ? "no-op=1" : std::string(), o.quiet);
     return st;
 }
 
